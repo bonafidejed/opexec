@@ -1,0 +1,162 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"testing"
+	"time"
+
+	connectop "github.com/1Password/connect-sdk-go/onepassword"
+)
+
+// TestGetSecretFromConnect_Timeout proves H2 is fixed: even though the Connect
+// SDK has no timeout/cancel of its own, a hung Connect server cannot block the
+// caller past the supplied context deadline.
+func TestGetSecretFromConnect_Timeout(t *testing.T) {
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-hang // block forever until released in the deferred cleanup
+	}))
+	// Release the handler BEFORE closing the server, otherwise httptest.Server.Close
+	// would block waiting for the outstanding request to complete.
+	defer func() {
+		close(hang)
+		srv.Close()
+	}()
+
+	t.Setenv("OP_CONNECT_HOST", srv.URL)
+	t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := GetSecretFromConnect(ctx, []string{"op://Vault/Item/field"})
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("returned too slowly (%v); the deadline is not being enforced", elapsed)
+	}
+}
+
+// TestGetSecretFromConnect_Cancelled verifies the per-reference ctx.Err() guard:
+// an already-cancelled context returns promptly without any network attempt.
+func TestGetSecretFromConnect_Cancelled(t *testing.T) {
+	t.Setenv("OP_CONNECT_HOST", "http://127.0.0.1:1") // never dialled; just needs to be set
+	t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err := GetSecretFromConnect(ctx, []string{"op://Vault/Item/field"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("returned too slowly; should bail immediately on a cancelled context")
+	}
+}
+
+// TestGetSecretFromOP_ContextCancelled is a light regression guard for H1: a
+// pre-cancelled context must not hang the Service Account path. It is gated
+// behind OP_EXEC_TEST_OP because it exercises the Extism/WASM core (and, with a
+// real token, the live 1Password API). Run with OP_EXEC_TEST_OP=1 to enable.
+func TestGetSecretFromOP_ContextCancelled(t *testing.T) {
+	if os.Getenv("OP_EXEC_TEST_OP") == "" {
+		t.Skip("set OP_EXEC_TEST_OP=1 to run the Service Account context test")
+	}
+	t.Setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_dummy_token_not_real")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err := GetSecretFromOP(ctx, []string{"op://Vault/Item/field"})
+	if err == nil {
+		t.Fatal("expected an error with a cancelled context")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("returned too slowly (%v); context does not appear to be honored", time.Since(start))
+	}
+}
+
+// TestShouldFallbackToServiceAccount pins the M1 fallback policy: which Connect
+// failures are retried against the Service Account and which are surfaced.
+func TestShouldFallbackToServiceAccount(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"reference invalid", errReferenceInvalid, false},
+		{"reference invalid wrapped", fmt.Errorf("ctx: %w", errReferenceInvalid), false},
+		{"field not found (ours)", errFieldNotFound, true},
+		{"field ambiguous (ours)", errFieldAmbiguous, true},
+		{"field not found wrapped", fmt.Errorf("OP Connect ...: %w", errFieldNotFound), true},
+		{"connect 401", &connectop.Error{StatusCode: http.StatusUnauthorized, Message: "bad token"}, true},
+		{"connect 403", &connectop.Error{StatusCode: http.StatusForbidden, Message: "forbidden"}, true},
+		{"connect 500", &connectop.Error{StatusCode: http.StatusInternalServerError, Message: "boom"}, true},
+		{"connect 404", &connectop.Error{StatusCode: http.StatusNotFound, Message: "no item"}, false},
+		{"connect 400", &connectop.Error{StatusCode: http.StatusBadRequest, Message: "bad request"}, false},
+		{"connect 404 wrapped", fmt.Errorf("could not retrieve: %w", &connectop.Error{StatusCode: http.StatusNotFound, Message: "x"}), false},
+		{"deadline exceeded", context.DeadlineExceeded, true},
+		{"canceled", context.Canceled, true},
+		{"transport url error", &url.Error{Op: "Get", URL: "http://connect", Err: errors.New("connection refused")}, true},
+		{"unknown error defaults to fallback", errors.New("some brand new failure"), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldFallbackToServiceAccount(tc.err); got != tc.want {
+				t.Fatalf("shouldFallbackToServiceAccount(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConnectErrorClassificationIntegration proves the full wiring: a real
+// GetSecretFromConnect failure against a stub Connect server is classified the
+// way M1 intends (500 -> fall back, 404 -> surface).
+func TestConnectErrorClassificationIntegration(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		wantFall   bool
+	}{
+		{"server error 500 falls back", http.StatusInternalServerError, true},
+		{"not found 404 surfaces", http.StatusNotFound, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.statusCode)
+				fmt.Fprintf(w, `{"status": %d, "message": "stub"}`, tc.statusCode)
+			}))
+			defer srv.Close()
+
+			t.Setenv("OP_CONNECT_HOST", srv.URL)
+			t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			_, err := GetSecretFromConnect(ctx, []string{"op://Vault/Item/field"})
+			if err == nil {
+				t.Fatalf("expected an error from a %d response, got nil", tc.statusCode)
+			}
+			if got := shouldFallbackToServiceAccount(err); got != tc.wantFall {
+				t.Fatalf("classification for %d = fallback:%v, want %v (err=%v)", tc.statusCode, got, tc.wantFall, err)
+			}
+		})
+	}
+}
