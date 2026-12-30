@@ -2,7 +2,8 @@
 
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
-As of this writing, H1, H2, and M1 are done; everything else is deferred.
+As of this writing, H1, H2, M1, L2, L3, N1 are done and V1 is verified correct;
+everything else is deferred.
 
 ---
 
@@ -36,6 +37,22 @@ As of this writing, H1, H2, and M1 are done; everything else is deferred.
 
 - N2 (partial) - removed the leftover alias comment above the connect import.
 
+- L2 - Untracked logFile.log (git rm --cached + .gitignore entry). Decision: the copy
+  still in git history leaks only one reference name (op://Kai/Twilio/credential), no
+  secret values, so history will NOT be scrubbed.
+
+- L3 - Log file permissions tightened 0666 -> 0600 (opexec.go os.OpenFile for opexec.log).
+  Note: permissions apply at creation only; delete an existing opexec.log to re-create it
+  with the owner-only mode.
+
+- N1 - go mod tidy. connect-sdk-go and onepassword-sdk-go are now direct requires.
+
+- V1 (resolved) - Response keying confirmed against the contract by the maintainer: the
+  response maps each requested id (the op:// reference) to its secret value, which is
+  what the code does. payloads/example_response_payload.json previously keyed values by a
+  config path ("providers/openai/apiKey"), which was a stale doc artifact; it now mirrors
+  the request id instead.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
@@ -64,9 +81,6 @@ As of this writing, H1, H2, and M1 are done; everything else is deferred.
 - L1 - Validate/echo ProtocolVersion (and optionally Provider). The request
   ProtocolVersion is parsed but ignored; the response always hardcodes 1. Validate the
   incoming version (reject unsupported) and echo it back.
-- L2 - Untrack committed logFile.log. It is tracked in git and leaks real reference names.
-  git rm --cached logFile.log and add to .gitignore. (Note: opexec.log is already ignored.)
-- L3 - Log file perms 0666 -> 0600 (opexec.go os.OpenFile(..., 0666)).
 - L4 - Trim reference strings; handle empty ids. strings.TrimSpace each ref (a stray
   leading space currently fails as "invalid reference"); optionally reject an empty/missing
   ids array rather than emitting an empty values.
@@ -74,8 +88,6 @@ As of this writing, H1, H2, and M1 are done; everything else is deferred.
   so contract drift is noticed instead of silently accepted.
 
 ### Nits / build hygiene
-- N1 - go mod tidy. connect-sdk-go and onepassword-sdk-go are marked // indirect in go.mod
-  though they are directly imported.
 - N3 - Reword confusing error string: "OP Connect the [section/]field does not exist on".
 - N4 - Drop the extra trailing newline in log.Printf calls (it stacks on top of the newline
   the log package already appends), which produces blank lines.
@@ -84,14 +96,9 @@ As of this writing, H1, H2, and M1 are done; everything else is deferred.
 - N6 - Optional parallel resolution. Resolution is sequential; refs could be resolved with
   bounded goroutines + ctx for latency on large batches.
 
-### Verify against the OpenClaw SecretRef contract
-- V1 - Response keying. Values are keyed by the op:// reference (vals[ref] = val). Confirm
-  this matches what OpenClaw expects (example_response_payload.json keys by config path,
-  e.g. "providers/openai/apiKey", which does not match the request id). Likely just a doc
-  example, but worth confirming against the contract.
-
 ---
 
-## Suggested next batch (cheap, behavior-preserving)
-L3 (log perms), L2 (untrack logFile.log), N1 (go mod tidy), then M4/M3 (extract + test the
-reference/field parsing), then M2.
+## Suggested next batch
+M4/M3 (extract parseReference/matchFields + table tests, name the "add more" constants),
+then M2 (item/vault title disambiguation). The nits (N3, N4, N5) touch log output that
+e2e.sh asserts on, so pair them with M4/M3 and update the assertions in the same commit.

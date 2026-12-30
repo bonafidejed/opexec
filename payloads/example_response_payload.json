@@ -1,1 +1,1 @@
-{ "protocolVersion": 1, "values": { "providers/openai/apiKey": "<openai-api-key>" } }
+{ "protocolVersion": 1, "values": { "op://Vault/Item/field": "<secret-value>" } }
