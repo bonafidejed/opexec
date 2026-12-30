@@ -35,3 +35,6 @@ payloads/*
 !payloads/example_response_payload.json
 /opexec
 *.log
+
+# Explicit (also covered by *.log): keep the stale debug log untracked.
+logFile.log
