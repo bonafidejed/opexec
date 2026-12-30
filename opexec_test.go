@@ -160,3 +160,166 @@ func TestConnectErrorClassificationIntegration(t *testing.T) {
 		})
 	}
 }
+
+func TestParseReference(t *testing.T) {
+	tests := []struct {
+		name    string
+		ref     string
+		want    secretReference
+		wantErr bool
+	}{
+		{"3-part", "op://Vault/Item/Field", secretReference{vault: "Vault", item: "Item", field: "Field"}, false},
+		{"4-part", "op://Vault/Item/Section/Field", secretReference{vault: "Vault", item: "Item", section: "Section", field: "Field"}, false},
+		{"missing prefix", "Vault/Item/Field", secretReference{}, true},
+		{"uppercase prefix rejected", "OP://Vault/Item/Field", secretReference{}, true},
+		{"too few parts", "op://Vault/Item", secretReference{}, true},
+		{"single part", "op://Vault", secretReference{}, true},
+		{"empty body", "op://", secretReference{}, true},
+		{"too many parts", "op://Vault/Item/Section/Sub/Field", secretReference{}, true},
+		// Pins the current lax behavior: empty parts parse successfully and
+		// are only rejected later when the Connect lookup fails.
+		{"empty vault accepted", "op:///Item/Field", secretReference{item: "Item", field: "Field"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReference(tt.ref)
+			if tt.wantErr {
+				if !errors.Is(err, errReferenceInvalid) {
+					t.Fatalf("parseReference(%q) err = %v, want errReferenceInvalid", tt.ref, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseReference(%q) unexpected error: %v", tt.ref, err)
+			}
+			if got != tt.want {
+				t.Errorf("parseReference(%q) = %+v, want %+v", tt.ref, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFindMatchingField(t *testing.T) {
+	section := func(id, label string) *connectop.ItemSection {
+		return &connectop.ItemSection{ID: id, Label: label}
+	}
+	tests := []struct {
+		name    string
+		fields  []*connectop.ItemField
+		ref     secretReference
+		want    string // expected field Value on success
+		wantErr error  // errFieldNotFound or errFieldAmbiguous
+	}{
+		{
+			name:   "nil section matches unsectioned ref",
+			fields: []*connectop.ItemField{{ID: "f1", Label: "username", Value: "v1"}},
+			ref:    secretReference{field: "username"},
+			want:   "v1",
+		},
+		{
+			name:   "implicit add-more section counts as unsectioned",
+			fields: []*connectop.ItemField{{ID: "f1", Label: "username", Value: "v1", Section: section(implicitSectionID, "")}},
+			ref:    secretReference{field: "username"},
+			want:   "v1",
+		},
+		{
+			name:    "explicit section does not match unsectioned ref",
+			fields:  []*connectop.ItemField{{ID: "f1", Label: "username", Value: "v1", Section: section("s1", "Login")}},
+			ref:     secretReference{field: "username"},
+			wantErr: errFieldNotFound,
+		},
+		{
+			name:   "field matched by ID instead of label",
+			fields: []*connectop.ItemField{{ID: "fld123", Label: "username", Value: "v1"}},
+			ref:    secretReference{field: "fld123"},
+			want:   "v1",
+		},
+		{
+			name:   "section matched by label",
+			fields: []*connectop.ItemField{{ID: "f1", Label: "password", Value: "v1", Section: section("s1", "Login")}},
+			ref:    secretReference{section: "Login", field: "password"},
+			want:   "v1",
+		},
+		{
+			name:   "section matched by ID",
+			fields: []*connectop.ItemField{{ID: "f1", Label: "password", Value: "v1", Section: section("s1", "Login")}},
+			ref:    secretReference{section: "s1", field: "password"},
+			want:   "v1",
+		},
+		{
+			name:    "sectioned ref rejects unsectioned field",
+			fields:  []*connectop.ItemField{{ID: "f1", Label: "password", Value: "v1"}},
+			ref:     secretReference{section: "Login", field: "password"},
+			wantErr: errFieldNotFound,
+		},
+		{
+			name:    "sectioned ref does not match add-more field",
+			fields:  []*connectop.ItemField{{ID: "f1", Label: "password", Value: "v1", Section: section(implicitSectionID, "")}},
+			ref:     secretReference{section: "Login", field: "password"},
+			wantErr: errFieldNotFound,
+		},
+		{
+			name: "sectioned ref picks the right duplicate",
+			fields: []*connectop.ItemField{
+				{ID: "f1", Label: "username", Value: "outside"},
+				{ID: "f2", Label: "username", Value: "inside", Section: section("s1", "Login")},
+			},
+			ref:  secretReference{section: "Login", field: "username"},
+			want: "inside",
+		},
+		{
+			name: "no match at all",
+			fields: []*connectop.ItemField{
+				{ID: "f1", Label: "username", Value: "v1"},
+				{ID: "f2", Label: "password", Value: "v2"},
+			},
+			ref:     secretReference{field: "hostname"},
+			wantErr: errFieldNotFound,
+		},
+		{
+			name: "duplicate labels are ambiguous",
+			fields: []*connectop.ItemField{
+				{ID: "f1", Label: "username", Value: "v1"},
+				{ID: "f2", Label: "username", Value: "v2"},
+			},
+			ref:     secretReference{field: "username"},
+			wantErr: errFieldAmbiguous,
+		},
+		{
+			name: "one label match plus one ID match is ambiguous",
+			fields: []*connectop.ItemField{
+				{ID: "f1", Label: "token", Value: "v1"},
+				{ID: "token", Label: "api token", Value: "v2"},
+			},
+			ref:     secretReference{field: "token"},
+			wantErr: errFieldAmbiguous,
+		},
+		{
+			name: "two matches inside same section are ambiguous",
+			fields: []*connectop.ItemField{
+				{ID: "f1", Label: "key", Value: "v1", Section: section("s1", "API")},
+				{ID: "f2", Label: "key", Value: "v2", Section: section("s1", "API")},
+			},
+			ref:     secretReference{section: "API", field: "key"},
+			wantErr: errFieldAmbiguous,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			item := &connectop.Item{Fields: tt.fields}
+			got, err := findMatchingField(item, tt.ref)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("findMatchingField() err = %v, want %v", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("findMatchingField() unexpected error: %v", err)
+			}
+			if got.Value != tt.want {
+				t.Errorf("findMatchingField() matched Value = %q, want %q", got.Value, tt.want)
+			}
+		})
+	}
+}

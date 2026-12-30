@@ -90,6 +90,76 @@ func GetSecretFromOP(ctx context.Context, refs []string) (map[string]string, err
 	return vals, nil
 }
 
+// secretReference is a parsed op:// reference. Section is empty for the
+// 3-part op://vault/item/field form.
+type secretReference struct {
+	vault   string
+	item    string
+	section string
+	field   string
+}
+
+// implicitSectionID is the section ID that 1Password Connect assigns to
+// fields that are not inside an explicit section. A field carrying it must
+// be treated as unsectioned when matching a 3-part reference.
+const implicitSectionID = "add more"
+
+// parseReference splits an op:// reference into its parts, accepting the
+// 3-part op://vault/item/field and 4-part op://vault/item/section/field
+// forms. Anything else wraps errReferenceInvalid.
+func parseReference(ref string) (secretReference, error) {
+	invalid := fmt.Errorf("OP Connect cannot continue, %s is not a valid 1Password reference string: %w", ref, errReferenceInvalid)
+	if !strings.HasPrefix(ref, "op://") {
+		return secretReference{}, invalid
+	}
+	parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
+	switch len(parts) {
+	case 3:
+		return secretReference{vault: parts[0], item: parts[1], field: parts[2]}, nil
+	case 4:
+		return secretReference{vault: parts[0], item: parts[1], section: parts[2], field: parts[3]}, nil
+	default:
+		return secretReference{}, invalid
+	}
+}
+
+// findMatchingField returns the single field on item selected by the
+// section/field parts of ref. Both section and field match on either their
+// label or their server-assigned ID. Fields Connect marks with
+// implicitSectionID count as unsectioned. It returns errFieldNotFound when
+// nothing matches and errFieldAmbiguous when more than one field does.
+func findMatchingField(item *connectop.Item, ref secretReference) (*connectop.ItemField, error) {
+	var matches []*connectop.ItemField
+	for _, field := range item.Fields {
+		if field.Label != ref.field && field.ID != ref.field {
+			continue
+		}
+		if ref.section == "" {
+			// Unsectioned reference: Connect represents a sectionless field
+			// either with a nil Section or the implicit "add more" section.
+			if field.Section != nil && field.Section.ID != implicitSectionID {
+				continue
+			}
+		} else {
+			if field.Section == nil {
+				continue
+			}
+			if field.Section.Label != ref.section && field.Section.ID != ref.section {
+				continue
+			}
+		}
+		matches = append(matches, field)
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return nil, errFieldNotFound
+	default:
+		return nil, errFieldAmbiguous
+	}
+}
+
 func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string, error) {
 	vals := make(map[string]string)
 
@@ -106,32 +176,12 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 		if err := ctx.Err(); err != nil {
 			return vals, fmt.Errorf("OP Connect cancelled before %s: %w", ref, err)
 		}
-		var refVault string
-		var refItem string
-		var refSection string
-		var refField string
-
-		if strings.HasPrefix(ref, "op://") {
-			refSplit := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-			switch len(refSplit) {
-			case 3:
-				refVault = refSplit[0]
-				refItem = refSplit[1]
-				refSection = ""
-				refField = refSplit[2]
-			case 4:
-				refVault = refSplit[0]
-				refItem = refSplit[1]
-				refSection = refSplit[2]
-				refField = refSplit[3]
-			default:
-				return vals, fmt.Errorf("OP Connect cannot continue, %s is not a valid 1Password reference string: %w", ref, errReferenceInvalid)
-			}
-		} else {
-			return vals, fmt.Errorf("OP Connect cannot continue, %s is not a valid 1Password reference string: %w", ref, errReferenceInvalid)
+		parsed, perr := parseReference(ref)
+		if perr != nil {
+			return vals, perr
 		}
 
-		cacheKey := refVault + "/" + refItem
+		cacheKey := parsed.vault + "/" + parsed.item
 
 		item, exists := itemCache[cacheKey]
 		if !exists {
@@ -140,7 +190,7 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 			// callWithDeadline so a hung Connect server can't block past the deadline.
 			var ferr error
 			item, ferr = callWithDeadline(ctx, func() (*connectop.Item, error) {
-				return conn.GetItem(refItem, refVault)
+				return conn.GetItem(parsed.item, parsed.vault)
 			})
 			if ferr != nil {
 				return vals, fmt.Errorf("OP Connect could not retrieve the item for %s because of: %w", ref, ferr)
@@ -149,38 +199,15 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 			itemCache[cacheKey] = item
 		}
 
-		var idxs []int
-		for i, field := range item.Fields {
-			if field.Label != refField && field.ID != refField {
-				continue
+		field, ferr := findMatchingField(item, parsed)
+		if ferr != nil {
+			if errors.Is(ferr, errFieldNotFound) {
+				return vals, fmt.Errorf("OP Connect the [section/]field does not exist on %s: %w", ref, ferr)
 			}
-			if refSection == "" {
-				if field.Section != nil {
-					if field.Section.ID != "add more" {
-						continue
-					}
-				}
-			} else {
-				if field.Section == nil {
-					continue
-				}
-				if field.Section.Label != refSection && field.Section.ID != refSection {
-					continue
-				}
-			}
-			idxs = append(idxs, i)
+			return vals, fmt.Errorf("OP Connect more than one field matched %s: %w", ref, ferr)
 		}
 
-		switch {
-		case len(idxs) == 0:
-			return vals, fmt.Errorf("OP Connect the [section/]field does not exist on %s: %w", ref, errFieldNotFound)
-		case len(idxs) > 1:
-			return vals, fmt.Errorf("OP Connect more than one field matched %s: %w", ref, errFieldAmbiguous)
-		}
-
-		idx := idxs[0]
-
-		vals[ref] = item.Fields[idx].Value
+		vals[ref] = field.Value
 	}
 
 	return vals, nil

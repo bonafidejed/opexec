@@ -2,8 +2,8 @@
 
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
-As of this writing, H1, H2, M1, L2, L3, N1 are done and V1 is verified correct;
-everything else is deferred.
+As of this writing, H1, H2, M1, M3, M4, L2, L3, N1 are done and V1 is verified
+correct; everything else is deferred.
 
 ---
 
@@ -53,6 +53,13 @@ everything else is deferred.
   config path ("providers/openai/apiKey"), which was a stale doc artifact; it now mirrors
   the request id instead.
 
+- M4/M3 - Extracted the pure logic out of GetSecretFromConnect with no behavior
+  change: parseReference(ref) returns a secretReference (vault/item/section/field),
+  and findMatchingField(item, ref) returns the single matching field or the
+  errFieldNotFound/errFieldAmbiguous sentinel. The implicit "add more" Connect
+  section literal is now the named constant implicitSectionID with an explanatory
+  comment. Covered by table-driven TestParseReference and TestFindMatchingField.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
@@ -68,14 +75,6 @@ everything else is deferred.
   same title) can silently resolve to the wrong one. Prefer UUID lookups / GetItemsByTitle
   to detect and error on ambiguity the way fields already are. The 3/4 reference split also
   assumes vault/item names contain no slash.
-- M3 - Hard-coded "add more" implicit-section id. GetSecretFromConnect treats a field
-  as "no section" when field.Section == nil OR field.Section.ID == "add more". This
-  depends on Connect emitting that exact literal. Centralize the implicit-section constants
-  and cover with unit tests.
-- M4 (partial) - Extract pure logic + unit tests. Pull out parseReference(ref) and
-  matchFields(item, section, field) from GetSecretFromConnect and add table-driven tests
-  (no section, "add more", duplicate labels, ID-vs-label matching, bad prefix, wrong part
-  count). Ties into M3.
 
 ### Low
 - L1 - Validate/echo ProtocolVersion (and optionally Provider). The request
@@ -99,6 +98,6 @@ everything else is deferred.
 ---
 
 ## Suggested next batch
-M4/M3 (extract parseReference/matchFields + table tests, name the "add more" constants),
-then M2 (item/vault title disambiguation). The nits (N3, N4, N5) touch log output that
-e2e.sh asserts on, so pair them with M4/M3 and update the assertions in the same commit.
+M2 (item/vault title disambiguation), then the small polish items L1/L4/L5. The nits
+(N3, N4, N5) touch log output that e2e.sh asserts on, so pair them with whichever batch
+changes log text and update the assertions in the same commit.
