@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,11 @@ func TestShouldFallbackToServiceAccount(t *testing.T) {
 		{"field not found (ours)", errFieldNotFound, true},
 		{"field ambiguous (ours)", errFieldAmbiguous, true},
 		{"field not found wrapped", fmt.Errorf("OP Connect ...: %w", errFieldNotFound), true},
+		{"vault not found (ours)", errVaultNotFound, true},
+		{"item not found (ours)", errItemNotFound, true},
+		{"vault ambiguous (ours)", errVaultAmbiguous, false},
+		{"item ambiguous (ours)", errItemAmbiguous, false},
+		{"item ambiguous wrapped", fmt.Errorf("OP Connect ...: %w", errItemAmbiguous), false},
 		{"connect 401", &connectop.Error{StatusCode: http.StatusUnauthorized, Message: "bad token"}, true},
 		{"connect 403", &connectop.Error{StatusCode: http.StatusForbidden, Message: "forbidden"}, true},
 		{"connect 500", &connectop.Error{StatusCode: http.StatusInternalServerError, Message: "boom"}, true},
@@ -118,6 +124,126 @@ func TestShouldFallbackToServiceAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := shouldFallbackToServiceAccount(tc.err); got != tc.want {
 				t.Fatalf("shouldFallbackToServiceAccount(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConnectResolutionClassification proves the M2 wiring against a stub
+// Connect server: duplicate vault/item titles are surfaced as ambiguity with
+// no Service Account fallback (so the resolver can never silently pick one),
+// while zero-match title lookups still fall back, ID-shaped parts resolve
+// directly, and unique titles resolve normally.
+func TestConnectResolutionClassification(t *testing.T) {
+	var (
+		vaultID  = strings.Repeat("a", 26)
+		vaultID2 = strings.Repeat("d", 26)
+		itemID   = strings.Repeat("b", 26)
+		itemID2  = strings.Repeat("c", 26)
+	)
+	tests := []struct {
+		name     string
+		routes   map[string]string
+		refs     []string
+		wantErr  error
+		wantFall bool
+		wantVal  string
+	}{
+		{
+			name: "duplicate vault titles surface as ambiguous",
+			routes: map[string]string{
+				"/v1/vaults": `[{"id":"` + vaultID + `","title":"Kai"},{"id":"` + vaultID2 + `","title":"Kai"}]`,
+			},
+			refs:     []string{"op://Kai/Radarr/hostname"},
+			wantErr:  errVaultAmbiguous,
+			wantFall: false,
+		},
+		{
+			name: "missing vault title still falls back",
+			routes: map[string]string{
+				"/v1/vaults": `[]`,
+			},
+			refs:     []string{"op://Nope/Radarr/hostname"},
+			wantErr:  errVaultNotFound,
+			wantFall: true,
+		},
+		{
+			name: "duplicate item titles surface as ambiguous",
+			routes: map[string]string{
+				"/v1/vaults":                                  `[{"id":"` + vaultID + `","title":"Kai"}]`,
+				"/v1/vaults/" + vaultID + "/items":            `[{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"}},{"id":"` + itemID2 + `","vault":{"id":"` + vaultID + `"}}]`,
+				"/v1/vaults/" + vaultID + "/items/" + itemID:  `{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"hostname","value":"one"}]}`,
+				"/v1/vaults/" + vaultID + "/items/" + itemID2: `{"id":"` + itemID2 + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"hostname","value":"two"}]}`,
+			},
+			refs:     []string{"op://Kai/Radarr/hostname"},
+			wantErr:  errItemAmbiguous,
+			wantFall: false,
+		},
+		{
+			name: "missing item title still falls back",
+			routes: map[string]string{
+				"/v1/vaults":                       `[{"id":"` + vaultID + `","title":"Kai"}]`,
+				"/v1/vaults/" + vaultID + "/items": `[]`,
+			},
+			refs:     []string{"op://Kai/Radarr/hostname"},
+			wantErr:  errItemNotFound,
+			wantFall: true,
+		},
+		{
+			name: "unique titles resolve normally",
+			routes: map[string]string{
+				"/v1/vaults":                                 `[{"id":"` + vaultID + `","title":"Kai"}]`,
+				"/v1/vaults/" + vaultID + "/items":           `[{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"}}]`,
+				"/v1/vaults/" + vaultID + "/items/" + itemID: `{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"hostname","value":"radarr.example"}]}`,
+			},
+			refs:    []string{"op://Kai/Radarr/hostname"},
+			wantVal: "radarr.example",
+		},
+		{
+			name: "id-shaped refs resolve directly without title lookups",
+			routes: map[string]string{
+				"/v1/vaults/" + vaultID + "/items/" + itemID: `{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"hostname","value":"direct"}]}`,
+			},
+			refs:    []string{"op://" + vaultID + "/" + itemID + "/hostname"},
+			wantVal: "direct",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, ok := tc.routes[r.URL.Path]
+				if !ok {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, `{"status": 404, "message": "unhandled route"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+
+			t.Setenv("OP_CONNECT_HOST", srv.URL)
+			t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			vals, err := GetSecretFromConnect(ctx, tc.refs)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("GetSecretFromConnect() err = %v, want %v", err, tc.wantErr)
+				}
+				if got := shouldFallbackToServiceAccount(err); got != tc.wantFall {
+					t.Fatalf("fallback classification = %v, want %v (err=%v)", got, tc.wantFall, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetSecretFromConnect() unexpected error: %v", err)
+			}
+			if got := vals[tc.refs[0]]; got != tc.wantVal {
+				t.Errorf("vals[%q] = %q, want %q", tc.refs[0], got, tc.wantVal)
 			}
 		})
 	}

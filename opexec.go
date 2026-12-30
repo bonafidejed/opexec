@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -32,13 +33,20 @@ type Response struct {
 // Sentinels for failures raised by our own Connect code path, so main() can
 // classify whether a Connect failure is worth retrying against the Service
 // Account. errReferenceInvalid is a syntax problem both backends see identically
-// (so it must not fall back); errFieldNotFound / errFieldAmbiguous come from our
-// hand-rolled field/section matcher, which differs from 1Password's official
-// Resolve used on the Service Account side (so it may be rescued there).
+// (so it must not fall back); errVaultAmbiguous / errItemAmbiguous mean the
+// vault data itself is ambiguous and must surface, because the Service Account
+// resolver faces the same duplicates and could silently pick a winner.
+// errFieldNotFound / errFieldAmbiguous and errVaultNotFound / errItemNotFound
+// come from our own resolution/matching, which differs from 1Password's
+// official Resolve used on the Service Account side (so they may be rescued there).
 var (
 	errReferenceInvalid = errors.New("invalid 1Password reference")
 	errFieldNotFound    = errors.New("field not found on item")
 	errFieldAmbiguous   = errors.New("ambiguous field match")
+	errVaultNotFound    = errors.New("no vault matched title")
+	errVaultAmbiguous   = errors.New("multiple vaults matched title")
+	errItemNotFound     = errors.New("no item matched title")
+	errItemAmbiguous    = errors.New("multiple items matched title")
 )
 
 // callWithDeadline runs fn and returns either its result or ctx.Err(),
@@ -160,6 +168,67 @@ func findMatchingField(item *connectop.Item, ref secretReference) (*connectop.It
 	}
 }
 
+// connectIDPattern matches the shape of a Connect vault/item ID: 26 lowercase
+// alphanumeric characters. It mirrors the SDK's internal isValidUUID so
+// reference parts can be dispatched to explicit ID or title resolution.
+var connectIDPattern = regexp.MustCompile(`^[a-z0-9]{26}$`)
+
+// resolveVaultID maps a reference's vault part to a vault ID. ID-shaped parts
+// are trusted as-is (matching the SDK's own behavior); titles are looked up
+// and must match exactly one vault, so duplicate titles surface as
+// errVaultAmbiguous instead of being hidden by the Service Account fallback.
+// Resolved IDs are cached for the run.
+func resolveVaultID(ctx context.Context, conn connect.Client, cache map[string]string, vaultRef string) (string, error) {
+	if id, ok := cache[vaultRef]; ok {
+		return id, nil
+	}
+	vaultID := vaultRef
+	if !connectIDPattern.MatchString(vaultRef) {
+		vaults, err := callWithDeadline(ctx, func() ([]connectop.Vault, error) {
+			return conn.GetVaultsByTitle(vaultRef)
+		})
+		if err != nil {
+			return "", fmt.Errorf("vault lookup for %q failed: %w", vaultRef, err)
+		}
+		switch len(vaults) {
+		case 0:
+			return "", fmt.Errorf("no vault titled %q: %w", vaultRef, errVaultNotFound)
+		case 1:
+			vaultID = vaults[0].ID
+		default:
+			return "", fmt.Errorf("%d vaults titled %q: %w", len(vaults), vaultRef, errVaultAmbiguous)
+		}
+	}
+	cache[vaultRef] = vaultID
+	return vaultID, nil
+}
+
+// resolveItem fetches the item named by a reference's item part from vaultID.
+// ID-shaped parts are fetched directly; titles are searched and must match
+// exactly one item, so duplicate titles surface as errItemAmbiguous instead
+// of silently resolving to whichever entry a title guess would return.
+func resolveItem(ctx context.Context, conn connect.Client, itemRef, vaultID string) (*connectop.Item, error) {
+	if connectIDPattern.MatchString(itemRef) {
+		return callWithDeadline(ctx, func() (*connectop.Item, error) {
+			return conn.GetItemByUUID(itemRef, vaultID)
+		})
+	}
+	items, err := callWithDeadline(ctx, func() ([]connectop.Item, error) {
+		return conn.GetItemsByTitle(itemRef, vaultID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	switch len(items) {
+	case 0:
+		return nil, fmt.Errorf("no item titled %q in vault %q: %w", itemRef, vaultID, errItemNotFound)
+	case 1:
+		return &items[0], nil
+	default:
+		return nil, fmt.Errorf("%d items titled %q in vault %q: %w", len(items), itemRef, vaultID, errItemAmbiguous)
+	}
+}
+
 func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string, error) {
 	vals := make(map[string]string)
 
@@ -171,6 +240,7 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 	log.Println("OP Connect client initialized.")
 
 	itemCache := make(map[string]*connectop.Item)
+	vaultCache := make(map[string]string)
 
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
@@ -181,17 +251,23 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 			return vals, perr
 		}
 
-		cacheKey := parsed.vault + "/" + parsed.item
+		// Resolve vault and item explicitly (instead of conn.GetItem's opaque
+		// title-or-UUID guesswork) so duplicate titles are detected as
+		// ambiguity and surfaced rather than masked by the fallback.
+		vaultID, verr := resolveVaultID(ctx, conn, vaultCache, parsed.vault)
+		if verr != nil {
+			return vals, fmt.Errorf("OP Connect could not resolve the vault for %s because of: %w", ref, verr)
+		}
+
+		cacheKey := vaultID + "/" + parsed.item
 
 		item, exists := itemCache[cacheKey]
 		if !exists {
-			// If it doesn't exist, fetch it from the Connect server. The SDK has
-			// no context-aware methods, so bound the blocking call with ctx via
-			// callWithDeadline so a hung Connect server can't block past the deadline.
+			// The resolvers below bound the SDK's blocking calls with ctx via
+			// callWithDeadline so a hung Connect server can't block past the
+			// deadline.
 			var ferr error
-			item, ferr = callWithDeadline(ctx, func() (*connectop.Item, error) {
-				return conn.GetItem(parsed.item, parsed.vault)
-			})
+			item, ferr = resolveItem(ctx, conn, parsed.item, vaultID)
 			if ferr != nil {
 				return vals, fmt.Errorf("OP Connect could not retrieve the item for %s because of: %w", ref, ferr)
 			}
@@ -228,9 +304,16 @@ func shouldFallbackToServiceAccount(err error) bool {
 	if errors.Is(err, errReferenceInvalid) {
 		return false
 	}
-	// Our matcher's field/section resolution differs from the official Resolve,
+	// Duplicate vault/item titles are a data problem in the vault itself; the
+	// Service Account resolver sees the same duplicates and could silently
+	// pick a winner, so ambiguity surfaces instead of gambling on the fallback.
+	if errors.Is(err, errVaultAmbiguous) || errors.Is(err, errItemAmbiguous) {
+		return false
+	}
+	// Our matcher's title/field resolution differs from the official Resolve,
 	// so give the Service Account path a chance to succeed.
-	if errors.Is(err, errFieldNotFound) || errors.Is(err, errFieldAmbiguous) {
+	if errors.Is(err, errFieldNotFound) || errors.Is(err, errFieldAmbiguous) ||
+		errors.Is(err, errVaultNotFound) || errors.Is(err, errItemNotFound) {
 		return true
 	}
 	// Structured Connect API errors are distinguishable by HTTP status.

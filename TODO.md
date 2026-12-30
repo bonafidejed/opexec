@@ -2,8 +2,8 @@
 
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
-As of this writing, H1, H2, M1, M3, M4, L2, L3, N1 are done and V1 is verified
-correct; everything else is deferred.
+As of this writing, H1, H2, M1, M2, M3, M4, L2, L3, N1 are done and V1 is
+verified correct; everything else is deferred.
 
 ---
 
@@ -60,6 +60,20 @@ correct; everything else is deferred.
   section literal is now the named constant implicitSectionID with an explanatory
   comment. Covered by table-driven TestParseReference and TestFindMatchingField.
 
+- M2 - Explicit vault/item resolution replaces conn.GetItem's opaque
+  title-or-UUID guesswork: resolveVaultID/resolveItem look titles up via
+  GetVaultsByTitle/GetItemsByTitle and classify the result with new sentinels
+  (errVaultNotFound/errVaultAmbiguous/errItemNotFound/errItemAmbiguous).
+  Ambiguity now SURFACES instead of falling back, closing the path where a
+  duplicate title made Connect refuse and the Service Account fallback then
+  silently picked a winner. Not-found keeps falling back (our title filter may
+  differ from the official Resolve). ID-shaped (26-char lowercase alnum) parts
+  resolve directly via GetItemByUUID, mirroring the SDK's isValidUUID. The
+  item cache is keyed by resolved vault ID and vault titles are cached per run.
+  Note: reference parsing still assumes vault/item titles contain no slash.
+  Tests: TestConnectResolutionClassification (httptest ambiguity/not-found/
+  happy-path/direct-ID) plus five new classifier table rows.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
@@ -68,13 +82,6 @@ correct; everything else is deferred.
 ---
 
 ## Deferred backlog
-
-### Medium
-- M2 - Duplicate item/vault title disambiguation. conn.GetItem(item, vault) relies on
-  the SDK title-or-UUID resolution; two items with the same title (or two vaults with the
-  same title) can silently resolve to the wrong one. Prefer UUID lookups / GetItemsByTitle
-  to detect and error on ambiguity the way fields already are. The 3/4 reference split also
-  assumes vault/item names contain no slash.
 
 ### Low
 - L1 - Validate/echo ProtocolVersion (and optionally Provider). The request
@@ -98,6 +105,7 @@ correct; everything else is deferred.
 ---
 
 ## Suggested next batch
-M2 (item/vault title disambiguation), then the small polish items L1/L4/L5. The nits
-(N3, N4, N5) touch log output that e2e.sh asserts on, so pair them with whichever batch
-changes log text and update the assertions in the same commit.
+The small polish items L1 (validate/echo ProtocolVersion), L4 (trim refs, reject empty
+ids), L5 (DisallowUnknownFields), ideally one commit each. Then the nits (N3, N4, N5),
+which touch log output that e2e.sh asserts on, and optional N6 (bounded parallel
+resolution).
