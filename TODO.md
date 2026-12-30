@@ -74,6 +74,31 @@ verified correct; everything else is deferred.
   Tests: TestConnectResolutionClassification (httptest ambiguity/not-found/
   happy-path/direct-ID) plus five new classifier table rows.
 
+- L1 - protocolVersion is now validated and echoed. It is OPENCLAW's exec
+  protocol envelope version (Gateway-sent; see
+  https://docs.openclaw.ai/gateway/secrets/secretref-contract), not opexec's
+  own version. validateRequest() rejects anything other than the one
+  implemented version (supportedProtocolVersion = 1), including a missing or
+  zero version, BEFORE any credential check or network call; the response now
+  echoes req.ProtocolVersion instead of hardcoding 1. The provider alias is
+  deliberately unvalidated (per the contract it is the operator-chosen
+  secrets.providers.<alias> name). Tests: TestValidateRequest + direct-binary
+  rejection checks + all e2e modes assert the echoed protocolVersion == 1.
+
+- Documentation discoveries (docs.openclaw.ai SecretRef contract, 2026-12-30):
+  - V1 further confirmed from source: response values are keyed by the request
+    id string (the docs example keys by config path only because that is what
+    its example ids are).
+  - New candidate item E1 - per-id errors. The contract allows partial
+    success: { "values": {...}, "errors": { "<id>": { "code": "NOT_FOUND" } } }.
+    OpenClaw displays codes NOT_FOUND and AMBIGUOUS_DUPLICATE_KEY (other codes
+    are accepted but hidden for secret-safety). opexec currently fails the
+    whole batch on any single bad ref; emitting per-id errors would let good
+    ids through and give OpenClaw nicer rendering. Medium-sized follow-up.
+  - Exec provider timeoutMs DEFAULTS TO 5000 (opexec's -timeout default is 9s).
+    The local OpenClaw config sets timeoutMs: 10000, so we are safe, but a
+    forker who omits it will be killed at 5s. Worth a README note in the L-batch.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
@@ -92,9 +117,6 @@ verified correct; everything else is deferred.
 ## Deferred backlog
 
 ### Low
-- L1 - Validate/echo ProtocolVersion (and optionally Provider). The request
-  ProtocolVersion is parsed but ignored; the response always hardcodes 1. Validate the
-  incoming version (reject unsupported) and echo it back.
 - L4 - Trim reference strings; handle empty ids. strings.TrimSpace each ref (a stray
   leading space currently fails as "invalid reference"); optionally reject an empty/missing
   ids array rather than emitting an empty values.
@@ -113,12 +135,16 @@ verified correct; everything else is deferred.
 ---
 
 ## Suggested next batch
-1. (DONE 2026-12-30) FIXTURES.md items created in Kai; all fixture modes verified
-   live. -dup-field pinned from observation: BOTH the Connect matcher and 1Password's
-   official Resolve refuse ambiguous field matches, so the assertion now requires
-   both to error. Live vault-title-duplicate testing was deliberately skipped
-   (needs a second identically-named vault + Connect token re-scope).
-2. The small polish items L1 (validate/echo ProtocolVersion), L4 (trim refs, reject
-   empty ids), L5 (DisallowUnknownFields), ideally one commit each. Then the nits
-   (N3, N4, N5), which touch log output that e2e.sh asserts on, and optional N6
-   (bounded parallel resolution).
+One commit at a time:
+1. L4 - trim references, reject empty/missing ids.
+2. L5 - json.Decoder DisallowUnknownFields (contract drift fails loudly).
+3. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
+   commit), plus the README note about exec timeoutMs defaulting to 5000.
+4. E1 (see Documentation discoveries) - per-id errors object with
+   NOT_FOUND / AMBIGUOUS_DUPLICATE_KEY codes; medium-sized design change.
+5. Optional N6 (bounded parallel resolution).
+
+Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified
+live; -dup-field pinned from observation (BOTH resolvers refuse ambiguous field
+matches). Live vault-title-duplicate testing deliberately skipped (needs a
+second identically-named vault + Connect token re-scope).

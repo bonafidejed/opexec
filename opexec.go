@@ -340,6 +340,27 @@ func shouldFallbackToServiceAccount(err error) bool {
 	return true
 }
 
+// supportedProtocolVersion is the version of OpenClaw's SecretRef exec
+// protocol (the stdin/stdout envelope defined by the Gateway, not opexec's
+// own version) that this build implements.
+// https://docs.openclaw.ai/gateway/secrets/secretref-contract
+const supportedProtocolVersion = 1
+
+// validateRequest rejects requests whose envelope this build cannot honor.
+// protocolVersion is OpenClaw's exec protocol version sent by the Gateway:
+// answering a request in a protocol we do not implement would be silent
+// contract drift, so anything other than the implemented version is refused
+// before any credential check or network call. The provider alias is
+// deliberately NOT validated: per the contract it is the operator-chosen
+// secrets.providers.<alias> name from the OpenClaw config
+// (^[a-z][a-z0-9_-]{0,63}$), which need not be "opexec".
+func validateRequest(req Request) error {
+	if req.ProtocolVersion != supportedProtocolVersion {
+		return fmt.Errorf("unsupported protocolVersion %d: this build implements OpenClaw exec protocol version %d", req.ProtocolVersion, supportedProtocolVersion)
+	}
+	return nil
+}
+
 func main() {
 	var err error
 
@@ -373,6 +394,10 @@ func main() {
 	err = json.Unmarshal(rawInput, &req)
 	if err != nil {
 		log.Fatalf("Unable to parse raw input as JSON: %v", err)
+	}
+	// Reject an envelope we cannot honor before touching credentials or the network.
+	if verr := validateRequest(req); verr != nil {
+		log.Fatalf("Rejecting request: %v", verr)
 	}
 	refs := req.IDs
 
@@ -416,7 +441,7 @@ func main() {
 	log.Printf("Got the secret values.")
 
 	resp := Response{
-		ProtocolVersion: 1,
+		ProtocolVersion: req.ProtocolVersion,
 		Values:          vals,
 	}
 

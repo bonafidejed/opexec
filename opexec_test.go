@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -445,6 +446,48 @@ func TestFindMatchingField(t *testing.T) {
 			}
 			if got.Value != tt.want {
 				t.Errorf("findMatchingField() matched Value = %q, want %q", got.Value, tt.want)
+			}
+		})
+	}
+}
+
+// TestValidateRequest pins L1: only OpenClaw exec protocol version 1 is
+// served; everything else (including a missing/zero version) is refused with
+// a message naming the offending version. The provider alias is deliberately
+// unvalidated (it is the operator's secrets.providers.<alias> name), so any
+// provider value must pass alongside version 1.
+func TestValidateRequest(t *testing.T) {
+	tests := []struct {
+		name     string
+		version  int
+		provider string
+		wantErr  bool
+	}{
+		{"supported v1", 1, "opexec", false},
+		{"supported v1, arbitrary alias", 1, "vault", false},
+		{"supported v1, empty provider", 1, "", false},
+		{"zero (missing) version", 0, "opexec", true},
+		{"future version", 2, "opexec", true},
+		{"negative version", -3, "opexec", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateRequest(Request{
+				ProtocolVersion: tt.version,
+				Provider:        tt.provider,
+				IDs:             []string{"op://Vault/Item/field"},
+			})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("validateRequest(version=%d) = nil, want error", tt.version)
+				}
+				if !strings.Contains(err.Error(), strconv.Itoa(tt.version)) {
+					t.Errorf("error %q does not mention the offending version %d", err, tt.version)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateRequest(version=%d, provider=%q) unexpected error: %v", tt.version, tt.provider, err)
 			}
 		})
 	}
