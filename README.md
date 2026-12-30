@@ -128,3 +128,29 @@ Then you can do a test like this from the command line:
 ```
 cat payloads/payload.json | ./opexec
 ```
+
+### End-to-End Test Suite
+`e2e.sh` runs the built binary against real 1Password with isolated
+environments per mode and asserts on both the JSON response and the routing
+provenance in the logs. It reads credentials from a `.env` file in the repo
+root (`OP_CONNECT_HOST`, `OP_CONNECT_TOKEN`, `OP_SERVICE_ACCOUNT_TOKEN`).
+
+Core modes (only need `.env` and `payloads/payload.json`):
+```
+./e2e.sh -connect            # Connect serves
+./e2e.sh -serviceaccount     # Service Account serves
+./e2e.sh -connect-fallback   # dead Connect host, Service Account rescues
+```
+
+Live fixture modes additionally exercise duplicate titles, sections,
+ambiguous fields, and not-found references. They need the throwaway items
+in `FIXTURES.md` and a local `e2e.config.json` (copy
+`e2e.config.sample.json`). Anything missing is reported as `SKIP` instead
+of failing, so a fresh fork stays green until you set fixtures up; add
+`-strict` to make skips fail in CI.
+```
+./e2e.sh -fixtures           # exact values, both backends must agree
+./e2e.sh -dupe               # duplicate item titles must fail loudly (no fallback)
+./e2e.sh -dup-field          # duplicate field labels fall through to the official resolver
+./e2e.sh -missing            # not-found falls back, then exits nonzero
+```

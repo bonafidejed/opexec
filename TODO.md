@@ -78,6 +78,14 @@ verified correct; everything else is deferred.
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
     with isolated env, response-shape assertions, and routing-provenance assertions.
+  - e2e.sh (live fixture suite): four more modes -fixtures (exact values, 3-part +
+    4-part refs, canary, BOTH backends must agree), -dupe (duplicate item titles
+    must surface; must NOT fall back), -dup-field (duplicate field labels detected
+    and handed to the official resolver), -missing (not-found falls back then
+    fails cleanly). Driven by gitignored e2e.config.json (template:
+    e2e.config.sample.json); missing config/credentials SKIP with exit 0, -strict
+    makes skips fail. Fixture spec: FIXTURES.md. All four verified live against
+    the Kai vault (2026-12-30).
 
 ---
 
@@ -105,7 +113,12 @@ verified correct; everything else is deferred.
 ---
 
 ## Suggested next batch
-The small polish items L1 (validate/echo ProtocolVersion), L4 (trim refs, reject empty
-ids), L5 (DisallowUnknownFields), ideally one commit each. Then the nits (N3, N4, N5),
-which touch log output that e2e.sh asserts on, and optional N6 (bounded parallel
-resolution).
+1. (DONE 2026-12-30) FIXTURES.md items created in Kai; all fixture modes verified
+   live. -dup-field pinned from observation: BOTH the Connect matcher and 1Password's
+   official Resolve refuse ambiguous field matches, so the assertion now requires
+   both to error. Live vault-title-duplicate testing was deliberately skipped
+   (needs a second identically-named vault + Connect token re-scope).
+2. The small polish items L1 (validate/echo ProtocolVersion), L4 (trim refs, reject
+   empty ids), L5 (DisallowUnknownFields), ideally one commit each. Then the nits
+   (N3, N4, N5), which touch log output that e2e.sh asserts on, and optional N6
+   (bounded parallel resolution).

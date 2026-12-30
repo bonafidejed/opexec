@@ -1,0 +1,14 @@
+{
+  "vault": "Kai",
+  "fixtures": {
+    "simple_item": "Radarr",
+    "simple_field": "hostname",
+    "dupe_item": "opexec-dupe",
+    "section_item": "opexec-fields"
+  },
+  "expected": {
+    "plain": "outside",
+    "sectioned": "inside",
+    "canary": "opexec-fixture-v1"
+  }
+}

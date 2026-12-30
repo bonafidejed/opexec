@@ -38,3 +38,6 @@ payloads/*
 
 # Explicit (also covered by *.log): keep the stale debug log untracked.
 logFile.log
+
+# Local live-e2e fixture configuration (copy e2e.config.sample.json to start).
+e2e.config.json
