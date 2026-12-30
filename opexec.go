@@ -241,7 +241,7 @@ func main() {
 	parentCtx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 	if *logToFile {
-		f, err := os.OpenFile("opexec.log", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
+		f, err := os.OpenFile("opexec.log", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0600)
 		if err != nil {
 			log.Fatalf("error opening log file: %v", err)
 		}
