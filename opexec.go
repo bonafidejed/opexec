@@ -53,17 +53,14 @@ const (
 
 // backendOutcome is the per-id result of one pass against one backend.
 // Values/Errors hold per-reference outcomes (the E1 model: a bad id never
-// poisons the batch). BatchErr is different in kind: a failure of the
-// backend itself (unreachable server, bad credentials, a blown deadline) is
-// not a fact about any single reference, so it aborts the run with the
-// process-level error path (exit 1, no JSON) instead of becoming N copies
-// of PROVIDER_ERROR.
+// poisons the batch). A failure of the backend itself (unreachable server, bad
+// credentials, a blown deadline) is returned separately as the function's error
+// and aborts the run (exit 1, no JSON) instead of becoming N copies of
+// PROVIDER_ERROR.
 type backendOutcome struct {
-	Values    map[string]string
-	Errors    map[string]error
-	BatchErr  error
-	servedBy  map[string]string // ref -> "connect" | "service-account"
-	saAttempt bool              // the Service Account path actually ran
+	Values   map[string]string
+	Errors   map[string]error
+	servedBy map[string]string // ref -> "connect" | "service-account"
 }
 
 func newBackendOutcome() backendOutcome {
@@ -87,10 +84,11 @@ func (o *backendOutcome) recordError(ref string, err error, backend string) {
 
 // idsNeedingFallback selects the per-id failures that E1's per-id fallback
 // retries against the Service Account, using the exact M1/M2 policy via
-// shouldFallbackToServiceAccount: our not-found/field-matcher classes retry;
-// invalid references, vault/item ambiguity, and reference-level 404/400
-// responses never do. Iteration follows orderedRefs so the retry order (and
-// the log) is deterministic even though Errors is a map.
+// shouldFallbackToServiceAccount: not-found/field-matcher classes and 404s
+// retry (the Connect token may lack vault scope or lag behind cloud); invalid
+// references, vault/item ambiguity, and 400-level responses never do. Iteration
+// follows orderedRefs so the retry order (and the log) is deterministic even
+// though Errors is a map.
 func (o backendOutcome) idsNeedingFallback(orderedRefs []string) []string {
 	var retry []string
 	for _, ref := range orderedRefs {
@@ -279,6 +277,9 @@ func GetSecretFromOP(ctx context.Context, refs []string) (backendOutcome, error)
 		}
 		val, err := client.Secrets().Resolve(ctx, ref)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				return backendOutcome{}, fmt.Errorf("1Password retrieval cancelled during %s: %w", ref, err)
+			}
 			out.recordError(ref, fmt.Errorf("1Password unable to retrieve the secret for %s due to: %w", ref, err), "service-account")
 			continue
 		}
@@ -311,14 +312,18 @@ func parseReference(ref string) (secretReference, error) {
 		return secretReference{}, invalid
 	}
 	parts := strings.Split(strings.TrimPrefix(ref, "op://"), "/")
-	switch len(parts) {
-	case 3:
-		return secretReference{vault: parts[0], item: parts[1], field: parts[2]}, nil
-	case 4:
-		return secretReference{vault: parts[0], item: parts[1], section: parts[2], field: parts[3]}, nil
-	default:
+	if len(parts) != 3 && len(parts) != 4 {
 		return secretReference{}, invalid
 	}
+	for _, p := range parts {
+		if strings.TrimSpace(p) == "" {
+			return secretReference{}, invalid
+		}
+	}
+	if len(parts) == 3 {
+		return secretReference{vault: parts[0], item: parts[1], field: parts[2]}, nil
+	}
+	return secretReference{vault: parts[0], item: parts[1], section: parts[2], field: parts[3]}, nil
 }
 
 // findMatchingField returns the single field on item selected by the
@@ -530,14 +535,16 @@ func shouldFallbackToServiceAccount(err error) bool {
 	if errors.As(err, &connErr) {
 		switch {
 		case connErr.StatusCode == http.StatusUnauthorized,
-			connErr.StatusCode == http.StatusForbidden:
-			// Bad Connect credentials/scope; the Service Account uses different creds.
+			connErr.StatusCode == http.StatusForbidden,
+			connErr.StatusCode == http.StatusNotFound:
+			// Bad Connect credentials/scope, missing vault scope, or stale cache;
+			// the Service Account uses different credentials and may see the item.
 			return true
 		case connErr.StatusCode >= http.StatusInternalServerError:
 			// Server-side problem on the Connect side.
 			return true
 		default:
-			// 404 not-found, 400, etc. -> a reference problem; surface it.
+			// 400, etc. -> malformed/unusable request; surface it.
 			return false
 		}
 	}
@@ -610,11 +617,19 @@ func validateRequest(req Request) error {
 // callers, applied once so BOTH backends see identical strings. Inner
 // whitespace is preserved: it is legitimate title content (e.g.
 // "op://My Vault/Some Item/field"). Responses are keyed by the canonical
-// (trimmed) id; the raw request is already logged for forensics.
+// Responses are keyed by the canonical (trimmed) id; the raw request is
+// already logged for forensics. Duplicate ids are deduplicated in first-seen
+// order to avoid redundant Resolve calls and duplicate log lines.
 func normalizeRefs(req Request) []string {
 	refs := make([]string, 0, len(req.IDs))
+	seen := make(map[string]struct{}, len(req.IDs))
 	for _, id := range req.IDs {
-		refs = append(refs, strings.TrimSpace(id))
+		ref := strings.TrimSpace(id)
+		if _, ok := seen[ref]; ok {
+			continue
+		}
+		seen[ref] = struct{}{}
+		refs = append(refs, ref)
 	}
 	return refs
 }
@@ -669,13 +684,18 @@ func main() {
 	// with full detail, retried against the Service Account when the M1/M2
 	// policy allows (failed ids only), and reported in the response's
 	// errors object with a contract wire code. Only backend-level failures
-	// (BatchErr: dead server, bad credentials, blown deadline) keep the
-	// process-level path: exit 1, no JSON.
+	// (dead server, bad credentials, blown deadline) keep the process-level
+	// path: exit 1, no JSON.
 	out := newBackendOutcome()
 	if haveConnect {
-		// Connect is primary; cap it below the overall deadline so a slow-but-alive
-		// Connect server can't starve the Service Account fallback.
-		connectCtx, cancelC := context.WithTimeout(parentCtx, *timeout*3/5)
+		// Connect is primary; when a Service Account fallback is available, cap
+		// Connect below the overall deadline so a slow-but-alive Connect server
+		// can't starve the fallback. Without a fallback, Connect gets the full budget.
+		connectCtx := parentCtx
+		cancelC := func() {}
+		if haveSA {
+			connectCtx, cancelC = context.WithTimeout(parentCtx, *timeout*3/5)
+		}
 		connectOut, cerr := GetSecretFromConnect(connectCtx, refs)
 		cancelC()
 
@@ -707,18 +727,8 @@ func main() {
 				// re-fetching what Connect already resolved.
 				log.Printf("Connect left %d of %d id(s) unresolved; falling back to Service Account for those", len(retry), len(refs))
 				saOut, saErr := GetSecretFromOP(parentCtx, retry)
-				if saErr != nil {
-					log.Fatalf("Error retrieving secret: %s", saErr)
-				}
-				// The Service Account attempt is the last word on retried ids.
-				for _, ref := range retry {
-					delete(out.Errors, ref)
-				}
-				for ref, val := range saOut.Values {
-					out.recordValue(ref, val, "service-account")
-				}
-				for ref, idErr := range saOut.Errors {
-					out.recordError(ref, idErr, "service-account")
+				if merr := mergeSAFallback(&out, retry, saOut, saErr); merr != nil {
+					log.Fatalf("Error retrieving secret: %s", merr)
 				}
 				logIDErrors(retry, out, "Service Account")
 			}
@@ -754,6 +764,35 @@ func main() {
 	log.Println("Outputting the response.")
 
 	fmt.Println(string(respData))
+}
+
+// mergeSAFallback applies the Service Account fallback result for retry onto
+// Connect's outcome. If the Service Account backend itself failed (saErr != nil)
+// but Connect already resolved at least one secret, those healthy secrets are
+// preserved and the retried ids carry saErr as per-id failures instead of
+// aborting the whole batch.
+func mergeSAFallback(out *backendOutcome, retry []string, saOut backendOutcome, saErr error) error {
+	if saErr != nil {
+		if len(out.Values) == 0 {
+			return saErr
+		}
+		log.Printf("Service Account fallback failed (%v); preserving %d secret(s) already resolved by Connect", saErr, len(out.Values))
+		for _, ref := range retry {
+			out.recordError(ref, saErr, "service-account")
+		}
+		return nil
+	}
+	// The Service Account attempt is the last word on retried ids.
+	for _, ref := range retry {
+		delete(out.Errors, ref)
+	}
+	for ref, val := range saOut.Values {
+		out.recordValue(ref, val, "service-account")
+	}
+	for ref, idErr := range saOut.Errors {
+		out.recordError(ref, idErr, "service-account")
+	}
+	return nil
 }
 
 // logIDErrors logs every collected per-id failure for the given ids, in

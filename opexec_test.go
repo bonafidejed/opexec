@@ -115,9 +115,9 @@ func TestShouldFallbackToServiceAccount(t *testing.T) {
 		{"connect 401", &connectop.Error{StatusCode: http.StatusUnauthorized, Message: "bad token"}, true},
 		{"connect 403", &connectop.Error{StatusCode: http.StatusForbidden, Message: "forbidden"}, true},
 		{"connect 500", &connectop.Error{StatusCode: http.StatusInternalServerError, Message: "boom"}, true},
-		{"connect 404", &connectop.Error{StatusCode: http.StatusNotFound, Message: "no item"}, false},
+		{"connect 404", &connectop.Error{StatusCode: http.StatusNotFound, Message: "no item"}, true},
 		{"connect 400", &connectop.Error{StatusCode: http.StatusBadRequest, Message: "bad request"}, false},
-		{"connect 404 wrapped", fmt.Errorf("could not retrieve: %w", &connectop.Error{StatusCode: http.StatusNotFound, Message: "x"}), false},
+		{"connect 404 wrapped", fmt.Errorf("could not retrieve: %w", &connectop.Error{StatusCode: http.StatusNotFound, Message: "x"}), true},
 		{"deadline exceeded", context.DeadlineExceeded, true},
 		{"canceled", context.Canceled, true},
 		{"transport url error", &url.Error{Op: "Get", URL: "http://connect", Err: errors.New("connection refused")}, true},
@@ -315,8 +315,8 @@ func TestConnectErrorClassificationIntegration(t *testing.T) {
 		if code := errorCodeFor(idErr); code != errCodeNotFound {
 			t.Fatalf("errorCodeFor(404) = %s, want %s", code, errCodeNotFound)
 		}
-		if shouldFallbackToServiceAccount(idErr) {
-			t.Fatal("a reference-level 404 must not be rescued by the Service Account")
+		if !shouldFallbackToServiceAccount(idErr) {
+			t.Fatal("a 404 should be fallback-eligible in case Connect lacks vault scope or is stale")
 		}
 		if isConnectInfraFailure(idErr) {
 			t.Fatal("a reference-level 404 must not classify as backend infra failure")
@@ -339,9 +339,13 @@ func TestParseReference(t *testing.T) {
 		{"single part", "op://Vault", secretReference{}, true},
 		{"empty body", "op://", secretReference{}, true},
 		{"too many parts", "op://Vault/Item/Section/Sub/Field", secretReference{}, true},
-		// Pins the current lax behavior: empty parts parse successfully and
-		// are only rejected later when the Connect lookup fails.
-		{"empty vault accepted", "op:///Item/Field", secretReference{item: "Item", field: "Field"}, false},
+		// Empty/whitespace segments are rejected rather than matching blank
+		// labels or falling through to unsectioned lookups.
+		{"empty vault rejected", "op:///Item/Field", secretReference{}, true},
+		{"empty item rejected", "op://Vault//Field", secretReference{}, true},
+		{"empty section rejected", "op://Vault/Item//Field", secretReference{}, true},
+		{"empty field rejected", "op://Vault/Item/", secretReference{}, true},
+		{"whitespace-only segment rejected", "op://Vault/ /Field", secretReference{}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -551,6 +555,7 @@ func TestNormalizeRefs(t *testing.T) {
 		{"preserves inner whitespace", []string{" op://My Vault/Some Item/field "}, []string{"op://My Vault/Some Item/field"}},
 		{"multiple ids trimmed independently", []string{" op://A/B/C", "op://D/E/F "}, []string{"op://A/B/C", "op://D/E/F"}},
 		{"newline padding trimmed", []string{"\nop://A/B/C\n"}, []string{"op://A/B/C"}},
+		{"duplicate ids deduplicated preserving order", []string{"op://A/B/C", " op://D/E/F", "op://A/B/C "}, []string{"op://A/B/C", "op://D/E/F"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -878,4 +883,38 @@ func TestGetSecretFromConnectMixedBatch(t *testing.T) {
 	if code := errorCodeFor(idErr); code != errCodeAmbiguous {
 		t.Fatalf("errorCodeFor(ambiguity) = %s, want %s", code, errCodeAmbiguous)
 	}
+}
+
+func TestMergeSAFallback(t *testing.T) {
+	const (
+		goodRef = "op://Kai/good/token"
+		badRef  = "op://Kai/missing/token"
+	)
+	saDown := errors.New("1Password unable to connect due to: bad token")
+
+	t.Run("preserves Connect values when SA fallback fails", func(t *testing.T) {
+		out := newBackendOutcome()
+		out.recordValue(goodRef, "secret", "connect")
+		out.recordError(badRef, errItemNotFound, "connect")
+
+		if err := mergeSAFallback(&out, []string{badRef}, backendOutcome{}, saDown); err != nil {
+			t.Fatalf("expected nil error when Connect resolved values, got %v", err)
+		}
+		if out.Values[goodRef] != "secret" {
+			t.Fatalf("lost Connect value: %+v", out.Values)
+		}
+		if !errors.Is(out.Errors[badRef], saDown) {
+			t.Fatalf("expected %v on %s, got %v", saDown, badRef, out.Errors[badRef])
+		}
+	})
+
+	t.Run("returns batch error when nothing was resolved", func(t *testing.T) {
+		out := newBackendOutcome()
+		out.recordError(badRef, errItemNotFound, "connect")
+
+		err := mergeSAFallback(&out, []string{badRef}, backendOutcome{}, saDown)
+		if !errors.Is(err, saDown) {
+			t.Fatalf("expected %v, got %v", saDown, err)
+		}
+	})
 }
