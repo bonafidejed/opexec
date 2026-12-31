@@ -3,7 +3,7 @@
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
 As of this writing, H1, H2, M1, M2, M3, M4, L1, L2, L3, L4, L5, N1, N3, N4,
-N5 are done and V1 is verified correct; everything else is deferred.
+N5, E1 are done and V1 is verified correct; only the optional N6 is deferred.
 
 ---
 
@@ -115,12 +115,11 @@ N5 are done and V1 is verified correct; everything else is deferred.
   - V1 further confirmed from source: response values are keyed by the request
     id string (the docs example keys by config path only because that is what
     its example ids are).
-  - New candidate item E1 - per-id errors. The contract allows partial
-    success: { "values": {...}, "errors": { "<id>": { "code": "NOT_FOUND" } } }.
-    OpenClaw displays codes NOT_FOUND and AMBIGUOUS_DUPLICATE_KEY (other codes
-    are accepted but hidden for secret-safety). opexec currently fails the
-    whole batch on any single bad ref; emitting per-id errors would let good
-    ids through and give OpenClaw nicer rendering. Medium-sized follow-up.
+  - Candidate item E1 (DONE, see above) - per-id errors. The contract allows
+    partial success: { "values": {...}, "errors": { "<id>": { "code":
+    "NOT_FOUND" } } }. OpenClaw displays codes NOT_FOUND and
+    AMBIGUOUS_DUPLICATE_KEY (other codes are accepted but hidden for
+    secret-safety). Implemented 2026-12-30.
   - Exec provider timeoutMs DEFAULTS TO 5000 (opexec's -timeout default is 9s).
     The local OpenClaw config sets timeoutMs: 10000, so we are safe, but a
     forker who omits it will be killed at 5s. Worth a README note in the L-batch.
@@ -141,17 +140,53 @@ N5 are done and V1 is verified correct; everything else is deferred.
     opexec -timeout defaults to 9s; dropping the config line gets opexec
     killed mid-retrieval at 5s.
 
+- E1 - Per-id errors per the SecretRef contract: one bad id no longer
+  poisons the batch. Both backends now return a backendOutcome (per-id
+  Values/Errors + a BatchErr for backend-level failures); main orchestrates
+  the Connect pass, logs each per-id failure with full detail, retries ONLY
+  the failed, policy-eligible ids against the Service Account (proven by the
+  "Connect left N of M id(s)" line and the -partial mode), and emits
+  { values, errors } where errors maps each failed id to a wire code.
+  Decisions (maintainer): (a) well-formed response = exit 0 - nonzero exits
+  are reserved for envelope failures and backend death; (b) retry failed ids
+  only (dead-Connect still re-runs the whole batch, so -connect-fallback is
+  bit-identical and M2's no-fallback-on-ambiguity guarantee is untouched);
+  (c) Service Account Resolve text is classified via classifySAError with
+  substrings pinned from live runs ("no item matched", "cannot be found",
+  "more than one ... matched"); drift lands on the hidden PROVIDER_ERROR
+  and the e2e code assertions catch it. Codes: NOT_FOUND and
+  AMBIGUOUS_DUPLICATE_KEY (OpenClaw-rendered), INVALID_REFERENCE and
+  PROVIDER_ERROR (accepted-but-hidden). No message on the wire
+  (secret-safety); opexec.log keeps the full diagnosis. New isConnectInfraFailure
+  splits backend-level failures (transport/401/403/5xx/deadline -> batch
+  exit 1, old behavior) from reference-shaped ones (sentinels, per-ref
+  404/400 -> per-id). Partial/mixed runs log "Resolution summary: connect=N,
+  service-account=M, errors=E of T ids" instead of a "Served by:" line.
+  Tests: TestErrorCodeFor, TestClassifySAError, TestIDsNeedingFallback
+  (incl. deterministic request-order retry), TestIsConnectInfraFailure,
+  TestLogProvenance, TestResponseMarshaling (exact wire shape),
+  TestGetSecretFromConnectMixedBatch (good+dupe coexist, httptest; stub IDs
+  must be exactly 26 chars or the SDK's GetItem loops in title fallback).
+  TestConnectResolutionClassification / TestConnectErrorClassificationIntegration
+  reworked for per-id outcomes. e2e: -dupe/-missing/-dup-field flipped from
+  rc!=0 to rc==0 + jq assertions on errors[id].code; new -partial mode
+  (good + missing in one batch: value and NOT_FOUND coexist). 8/8 modes
+  verified live (2026-12-30). Docs: README SecretRef section,
+  payloads/example_response_payload.json, FIXTURES.md, e2e.sh usage.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
     with isolated env, response-shape assertions, and routing-provenance assertions.
-  - e2e.sh (live fixture suite): four more modes -fixtures (exact values, 3-part +
-    4-part refs, canary, BOTH backends must agree), -dupe (duplicate item titles
-    must surface; must NOT fall back), -dup-field (duplicate field labels detected
-    and handed to the official resolver), -missing (not-found falls back then
-    fails cleanly). Driven by gitignored e2e.config.json (template:
+  - e2e.sh (live fixture suite): five modes -fixtures (exact values, 3-part +
+    4-part refs, canary, BOTH backends must agree), -dupe (duplicate item
+    titles must surface as per-id AMBIGUOUS_DUPLICATE_KEY; must NOT fall
+    back), -dup-field (duplicate field labels detected and handed to the
+    official resolver), -missing (not-found falls back then reports per-id
+    NOT_FOUND), -partial (good + missing in one batch: values and per-id
+    errors coexist). Driven by gitignored e2e.config.json (template:
     e2e.config.sample.json); missing config/credentials SKIP with exit 0, -strict
-    makes skips fail. Fixture spec: FIXTURES.md. All four verified live against
+    makes skips fail. Fixture spec: FIXTURES.md. All five verified live against
     the Kai vault (2026-12-30).
 
 ---
@@ -168,12 +203,8 @@ N5 are done and V1 is verified correct; everything else is deferred.
 ---
 
 ## Suggested next batch
-One commit at a time:
-1. E1 (see Documentation discoveries) - per-id errors object with
-   NOT_FOUND / AMBIGUOUS_DUPLICATE_KEY codes; medium-sized design change.
-   Questions queued: exit-code policy for partial success, code mapping,
-   how per-id failures interact with the SA fallback, e2e re-assertions.
-2. Optional N6 (bounded parallel resolution) - recommend skipping unless
+The backlog is empty except:
+1. Optional N6 (bounded parallel resolution) - recommend skipping unless
    real batch latency is ever observed.
 
 Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified

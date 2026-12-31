@@ -28,6 +28,191 @@ type Request struct {
 type Response struct {
 	ProtocolVersion int               `json:"protocolVersion"`
 	Values          map[string]string `json:"values"`
+	// Errors carries per-id outcomes per the SecretRef exec contract. Only
+	// Code is sent: per-id message text is accepted by the Gateway but
+	// hidden, and putting resolver detail on the wire risks leaking secret
+	// material, so full detail stays in the opexec.log trail.
+	Errors map[string]ResponseError `json:"errors,omitempty"`
+}
+
+// ResponseError is the per-id error entry of the exec response.
+type ResponseError struct {
+	Code string `json:"code"`
+}
+
+// Wire codes for ResponseError.Code. NOT_FOUND and AMBIGUOUS_DUPLICATE_KEY
+// are the two codes OpenClaw renders to the operator (with provider and id);
+// the others are contract-accepted but hidden, which keeps them honest
+// carriers for failures OpenClaw has no presentation for.
+const (
+	errCodeNotFound         = "NOT_FOUND"
+	errCodeAmbiguous        = "AMBIGUOUS_DUPLICATE_KEY"
+	errCodeInvalidReference = "INVALID_REFERENCE"
+	errCodeProviderError    = "PROVIDER_ERROR"
+)
+
+// backendOutcome is the per-id result of one pass against one backend.
+// Values/Errors hold per-reference outcomes (the E1 model: a bad id never
+// poisons the batch). BatchErr is different in kind: a failure of the
+// backend itself (unreachable server, bad credentials, a blown deadline) is
+// not a fact about any single reference, so it aborts the run with the
+// process-level error path (exit 1, no JSON) instead of becoming N copies
+// of PROVIDER_ERROR.
+type backendOutcome struct {
+	Values    map[string]string
+	Errors    map[string]error
+	BatchErr  error
+	servedBy  map[string]string // ref -> "connect" | "service-account"
+	saAttempt bool              // the Service Account path actually ran
+}
+
+func newBackendOutcome() backendOutcome {
+	return backendOutcome{
+		Values:   make(map[string]string),
+		Errors:   make(map[string]error),
+		servedBy: make(map[string]string),
+	}
+}
+
+// recordValue/recordError attribute an id to the backend that produced it.
+func (o *backendOutcome) recordValue(ref, value, backend string) {
+	o.Values[ref] = value
+	o.servedBy[ref] = backend
+}
+
+func (o *backendOutcome) recordError(ref string, err error, backend string) {
+	o.Errors[ref] = err
+	o.servedBy[ref] = backend
+}
+
+// idsNeedingFallback selects the per-id failures that E1's per-id fallback
+// retries against the Service Account, using the exact M1/M2 policy via
+// shouldFallbackToServiceAccount: our not-found/field-matcher classes retry;
+// invalid references, vault/item ambiguity, and reference-level 404/400
+// responses never do. Iteration follows orderedRefs so the retry order (and
+// the log) is deterministic even though Errors is a map.
+func (o backendOutcome) idsNeedingFallback(orderedRefs []string) []string {
+	var retry []string
+	for _, ref := range orderedRefs {
+		if err, ok := o.Errors[ref]; ok && shouldFallbackToServiceAccount(err) {
+			retry = append(retry, ref)
+		}
+	}
+	return retry
+}
+
+// outcomeSummary is the mixed/partial-batch provenance line. Pure
+// single-backend runs keep the exact "Served by:" lines instead. Error ids
+// are counted separately from served ids: an id that Connect failed on and
+// the Service Account also failed on is an error, not a service-account
+// success.
+func (o backendOutcome) outcomeSummary() string {
+	return fmt.Sprintf("Resolution summary: connect=%d, service-account=%d, errors=%d of %d ids",
+		o.valueCount("connect"), o.valueCount("service-account"), len(o.Errors), len(o.Values)+len(o.Errors))
+}
+
+func (o backendOutcome) valueCount(backend string) int {
+	n := 0
+	for ref := range o.Values {
+		if o.servedBy[ref] == backend {
+			n++
+		}
+	}
+	return n
+}
+
+// logProvenance records which backend served the batch. Only an all-served
+// run from one backend earns its exact "Served by:" line (the e2e suite and
+// operators rely on those strings); anything partial or errored gets the
+// honest summary instead.
+func logProvenance(o backendOutcome) {
+	if len(o.Errors) == 0 && len(o.Values) > 0 {
+		if n := o.valueCount("connect"); n == len(o.Values) {
+			log.Printf("Served by: connect")
+			return
+		}
+		if n := o.valueCount("service-account"); n == len(o.Values) {
+			log.Printf("Served by: service-account")
+			return
+		}
+	}
+	log.Println(o.outcomeSummary())
+}
+
+// classifySAError maps the 1Password SDK's untyped Resolve failure text to a
+// wire code. The Service Account core exposes no typed errors, so these
+// substrings are pinned from live observations (2026-12-30) of the official
+// resolver: missing item -> "no item matched the secret reference query",
+// missing field -> "the specified field cannot be found within the item",
+// ambiguity -> "more than one field matched the secret reference". Anything
+// unrecognized lands on PROVIDER_ERROR (accepted but hidden by OpenClaw) and
+// the e2e per-id code assertions catch drift loudly.
+func classifySAError(err error) string {
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "more than one") && strings.Contains(text, "matched"):
+		return errCodeAmbiguous
+	case strings.Contains(text, "no item matched"),
+		strings.Contains(text, "cannot be found"):
+		return errCodeNotFound
+	}
+	return ""
+}
+
+// errorCodeFor maps any collected failure to its wire code. Connect-side
+// failures classify by their sentinel wrappers; a structured Connect API
+// error without a sentinel is a reference-level HTTP answer (404 is a
+// genuine not-found, other 4xx are malformed/unusable references); SA-side
+// failures go through the text classifier. Anything else is an opaque
+// provider failure.
+func errorCodeFor(err error) string {
+	switch {
+	case errors.Is(err, errReferenceInvalid):
+		return errCodeInvalidReference
+	case errors.Is(err, errFieldNotFound), errors.Is(err, errVaultNotFound), errors.Is(err, errItemNotFound):
+		return errCodeNotFound
+	case errors.Is(err, errFieldAmbiguous), errors.Is(err, errVaultAmbiguous), errors.Is(err, errItemAmbiguous):
+		return errCodeAmbiguous
+	}
+	var connErr *connectop.Error
+	if errors.As(err, &connErr) {
+		if connErr.StatusCode == http.StatusNotFound {
+			return errCodeNotFound
+		}
+		return errCodeInvalidReference
+	}
+	if code := classifySAError(err); code != "" {
+		return code
+	}
+	return errCodeProviderError
+}
+
+// isConnectInfraFailure reports whether a Connect-side failure says the
+// backend itself is unusable (unreachable server, bad Connect credentials,
+// 5xx, blown deadline) rather than something being wrong with one reference.
+// Infra failures abort the whole Connect pass and take the batch fallback
+// path; reference-shaped failures (our sentinels, per-ref 404/400) are
+// collected per-id so one bad id cannot poison the batch.
+func isConnectInfraFailure(err error) bool {
+	if errors.Is(err, errReferenceInvalid) ||
+		errors.Is(err, errFieldNotFound) || errors.Is(err, errFieldAmbiguous) ||
+		errors.Is(err, errVaultNotFound) || errors.Is(err, errVaultAmbiguous) ||
+		errors.Is(err, errItemNotFound) || errors.Is(err, errItemAmbiguous) {
+		return false
+	}
+	var connErr *connectop.Error
+	if errors.As(err, &connErr) {
+		switch {
+		case connErr.StatusCode == http.StatusUnauthorized,
+			connErr.StatusCode == http.StatusForbidden,
+			connErr.StatusCode >= http.StatusInternalServerError:
+			return true
+		default:
+			return false
+		}
+	}
+	// Deadline/cancel/transport/etc.: the backend itself is suspect.
+	return true
 }
 
 // Sentinels for failures raised by our own Connect code path, so main() can
@@ -71,31 +256,36 @@ func callWithDeadline[T any](ctx context.Context, fn func() (T, error)) (T, erro
 	}
 }
 
-func GetSecretFromOP(ctx context.Context, refs []string) (map[string]string, error) {
-	vals := make(map[string]string)
+// GetSecretFromOP resolves refs through the Service Account path. Per-ref
+// Resolve failures are collected per-id (E1): the batch continues and each
+// failed id gets a classified wire code. Only failures of the backend itself
+// (client/credential setup, a blown deadline) come back as a batch error.
+func GetSecretFromOP(ctx context.Context, refs []string) (backendOutcome, error) {
+	out := newBackendOutcome()
 	client, err := onepassword.NewClient(
 		ctx,
 		onepassword.WithServiceAccountToken(os.Getenv("OP_SERVICE_ACCOUNT_TOKEN")),
 		onepassword.WithIntegrationInfo("opexec for OpenClaw", "v1.0.0"),
 	)
 	if err != nil {
-		return vals, fmt.Errorf("1Password unable to connect due to: %w", err)
+		return backendOutcome{}, fmt.Errorf("1Password unable to connect due to: %w", err)
 	}
 
 	log.Println("1Password connected.")
 
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
-			return vals, fmt.Errorf("1Password retrieval cancelled before %s: %w", ref, err)
+			return backendOutcome{}, fmt.Errorf("1Password retrieval cancelled before %s: %w", ref, err)
 		}
 		val, err := client.Secrets().Resolve(ctx, ref)
 		if err != nil {
-			return vals, fmt.Errorf("1Password unable to retrieve the secret for %s due to: %w", ref, err)
+			out.recordError(ref, fmt.Errorf("1Password unable to retrieve the secret for %s due to: %w", ref, err), "service-account")
+			continue
 		}
-		vals[ref] = val
+		out.recordValue(ref, val, "service-account")
 	}
 
-	return vals, nil
+	return out, nil
 }
 
 // secretReference is a parsed op:// reference. Section is empty for the
@@ -229,12 +419,18 @@ func resolveItem(ctx context.Context, conn connect.Client, itemRef, vaultID stri
 	}
 }
 
-func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string, error) {
-	vals := make(map[string]string)
+// GetSecretFromConnect resolves refs through the Connect path. Reference-
+// shaped failures (bad syntax, our resolution sentinels, per-ref 4xx) are
+// collected per-id (E1) so one bad id cannot poison the batch; a failure
+// that says the Connect backend itself is unusable (isConnectInfraFailure)
+// aborts the pass and returns a batch error, which keeps the dead-server
+// fallback a whole-batch path with its familiar "Served by:" provenance.
+func GetSecretFromConnect(ctx context.Context, refs []string) (backendOutcome, error) {
+	out := newBackendOutcome()
 
 	conn, err := connect.NewClientFromEnvironment()
 	if err != nil {
-		return vals, fmt.Errorf("OP Connect could not connect to the server because of: %w", err)
+		return backendOutcome{}, fmt.Errorf("OP Connect could not connect to the server because of: %w", err)
 	}
 
 	log.Println("OP Connect client initialized.")
@@ -244,11 +440,12 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
-			return vals, fmt.Errorf("OP Connect cancelled before %s: %w", ref, err)
+			return backendOutcome{}, fmt.Errorf("OP Connect cancelled before %s: %w", ref, err)
 		}
 		parsed, perr := parseReference(ref)
 		if perr != nil {
-			return vals, perr
+			out.recordError(ref, perr, "connect")
+			continue
 		}
 
 		// Resolve vault and item explicitly (instead of conn.GetItem's opaque
@@ -256,7 +453,12 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 		// ambiguity and surfaced rather than masked by the fallback.
 		vaultID, verr := resolveVaultID(ctx, conn, vaultCache, parsed.vault)
 		if verr != nil {
-			return vals, fmt.Errorf("OP Connect could not resolve the vault for %s because of: %w", ref, verr)
+			wrapped := fmt.Errorf("OP Connect could not resolve the vault for %s because of: %w", ref, verr)
+			if isConnectInfraFailure(verr) {
+				return backendOutcome{}, wrapped
+			}
+			out.recordError(ref, wrapped, "connect")
+			continue
 		}
 
 		cacheKey := vaultID + "/" + parsed.item
@@ -269,7 +471,12 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 			var ferr error
 			item, ferr = resolveItem(ctx, conn, parsed.item, vaultID)
 			if ferr != nil {
-				return vals, fmt.Errorf("OP Connect could not retrieve the item for %s because of: %w", ref, ferr)
+				wrapped := fmt.Errorf("OP Connect could not retrieve the item for %s because of: %w", ref, ferr)
+				if isConnectInfraFailure(ferr) {
+					return backendOutcome{}, wrapped
+				}
+				out.recordError(ref, wrapped, "connect")
+				continue
 			}
 			// Store the retrieved item in the cache for subsequent loops
 			itemCache[cacheKey] = item
@@ -278,15 +485,17 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 		field, ferr := findMatchingField(item, parsed)
 		if ferr != nil {
 			if errors.Is(ferr, errFieldNotFound) {
-				return vals, fmt.Errorf("OP Connect could not find the requested field on the item for %s: %w", ref, ferr)
+				out.recordError(ref, fmt.Errorf("OP Connect could not find the requested field on the item for %s: %w", ref, ferr), "connect")
+			} else {
+				out.recordError(ref, fmt.Errorf("OP Connect more than one field matched %s: %w", ref, ferr), "connect")
 			}
-			return vals, fmt.Errorf("OP Connect more than one field matched %s: %w", ref, ferr)
+			continue
 		}
 
-		vals[ref] = field.Value
+		out.recordValue(ref, field.Value, "connect")
 	}
 
-	return vals, nil
+	return out, nil
 
 }
 
@@ -452,43 +661,90 @@ func main() {
 	haveConnect := os.Getenv("OP_CONNECT_HOST") != "" && os.Getenv("OP_CONNECT_TOKEN") != ""
 	haveSA := os.Getenv("OP_SERVICE_ACCOUNT_TOKEN") != ""
 
-	var vals map[string]string
-	switch {
-	case haveConnect:
+	if !haveConnect && !haveSA {
+		log.Fatalln("Environment Variable(s) not found! To use Connect, set OP_CONNECT_HOST and OP_CONNECT_TOKEN. To use 1Password, set OP_SERVICE_ACCOUNT_TOKEN.")
+	}
+
+	// E1 orchestration. Per-id failures never abort the run: they are logged
+	// with full detail, retried against the Service Account when the M1/M2
+	// policy allows (failed ids only), and reported in the response's
+	// errors object with a contract wire code. Only backend-level failures
+	// (BatchErr: dead server, bad credentials, blown deadline) keep the
+	// process-level path: exit 1, no JSON.
+	out := newBackendOutcome()
+	if haveConnect {
 		// Connect is primary; cap it below the overall deadline so a slow-but-alive
 		// Connect server can't starve the Service Account fallback.
 		connectCtx, cancelC := context.WithTimeout(parentCtx, *timeout*3/5)
-		vals, err = GetSecretFromConnect(connectCtx, refs)
+		connectOut, cerr := GetSecretFromConnect(connectCtx, refs)
 		cancelC()
-		if err != nil {
-			if haveSA && shouldFallbackToServiceAccount(err) && parentCtx.Err() == nil {
-				log.Printf("Connect failed (%v); falling back to Service Account for all %d refs", err, len(refs))
-				vals, err = GetSecretFromOP(parentCtx, refs)
-				if err == nil {
-					log.Printf("Served by: service-account (Connect had failed)")
+
+		if cerr != nil {
+			// Backend-level Connect failure: the whole-batch fallback path,
+			// byte-identical to pre-E1 so dead-Connect runs behave exactly
+			// as before.
+			if haveSA && shouldFallbackToServiceAccount(cerr) && parentCtx.Err() == nil {
+				log.Printf("Connect failed (%v); falling back to Service Account for all %d refs", cerr, len(refs))
+				saOut, saErr := GetSecretFromOP(parentCtx, refs)
+				if saErr != nil {
+					log.Fatalf("Error retrieving secret: %s", saErr)
 				}
+				out = saOut
+				log.Printf("Served by: service-account (Connect had failed)")
+				logIDErrors(refs, out, "Service Account")
+				if len(out.Errors) > 0 {
+					log.Println(out.outcomeSummary())
+				}
+			} else {
+				log.Fatalf("Error retrieving secret: %s", cerr)
 			}
-			// Otherwise keep the Connect error and surface it below.
 		} else {
-			log.Printf("Served by: connect")
+			out = connectOut
+			logIDErrors(refs, out, "Connect")
+
+			if retry := out.idsNeedingFallback(refs); haveSA && len(retry) > 0 && parentCtx.Err() == nil {
+				// E1 per-id fallback: retry exactly the failed ids, never
+				// re-fetching what Connect already resolved.
+				log.Printf("Connect left %d of %d id(s) unresolved; falling back to Service Account for those", len(retry), len(refs))
+				saOut, saErr := GetSecretFromOP(parentCtx, retry)
+				if saErr != nil {
+					log.Fatalf("Error retrieving secret: %s", saErr)
+				}
+				// The Service Account attempt is the last word on retried ids.
+				for _, ref := range retry {
+					delete(out.Errors, ref)
+				}
+				for ref, val := range saOut.Values {
+					out.recordValue(ref, val, "service-account")
+				}
+				for ref, idErr := range saOut.Errors {
+					out.recordError(ref, idErr, "service-account")
+				}
+				logIDErrors(retry, out, "Service Account")
+			}
+			logProvenance(out)
 		}
-	case haveSA:
-		vals, err = GetSecretFromOP(parentCtx, refs)
-		if err == nil {
-			log.Printf("Served by: service-account")
+	} else {
+		saOut, saErr := GetSecretFromOP(parentCtx, refs)
+		if saErr != nil {
+			log.Fatalf("Error retrieving secret: %s", saErr)
 		}
-	default:
-		log.Fatalln("Environment Variable(s) not found! To use Connect, set OP_CONNECT_HOST and OP_CONNECT_TOKEN. To use 1Password, set OP_SERVICE_ACCOUNT_TOKEN.")
-	}
-	if err != nil {
-		log.Fatalf("Error retrieving secret: %s", err)
+		out = saOut
+		logIDErrors(refs, out, "Service Account")
+		logProvenance(out)
 	}
 
 	log.Println("Got the secret values.")
 
 	resp := Response{
 		ProtocolVersion: req.ProtocolVersion,
-		Values:          vals,
+		Values:          out.Values,
+	}
+	if len(out.Errors) > 0 {
+		resp.Errors = make(map[string]ResponseError, len(out.Errors))
+		for ref, idErr := range out.Errors {
+			resp.Errors[ref] = ResponseError{Code: errorCodeFor(idErr)}
+		}
 	}
 
 	respData, err := json.Marshal(resp)
@@ -498,4 +754,15 @@ func main() {
 	log.Println("Outputting the response.")
 
 	fmt.Println(string(respData))
+}
+
+// logIDErrors logs every collected per-id failure for the given ids, in
+// request order, with the full underlying error text (wire responses carry
+// only the code; the log carries the diagnosis).
+func logIDErrors(refs []string, out backendOutcome, backend string) {
+	for _, ref := range refs {
+		if idErr, ok := out.Errors[ref]; ok {
+			log.Printf("%s could not resolve %s (code %s): %v", backend, ref, errorCodeFor(idErr), idErr)
+		}
+	}
 }

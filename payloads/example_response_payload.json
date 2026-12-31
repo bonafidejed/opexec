@@ -1,1 +1,1 @@
-{ "protocolVersion": 1, "values": { "op://Vault/Item/field": "<secret-value>" } }
+{ "protocolVersion": 1, "values": { "op://Vault/Item/field": "<secret-value>" }, "errors": { "op://Vault/Missing/field": { "code": "NOT_FOUND" } } }

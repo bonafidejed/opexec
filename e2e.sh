@@ -13,10 +13,14 @@
 #   ./e2e.sh -fixtures          -> exact values for unsectioned/sectioned/canary
 #                                  refs, on BOTH backends, which must agree
 #   ./e2e.sh -dupe              -> duplicate item titles must SURFACE as an
-#                                  error; never fall back and silently pick one
+#                                  AMBIGUOUS_DUPLICATE_KEY per-id error; never
+#                                  fall back and silently pick one
 #   ./e2e.sh -dup-field         -> duplicate field labels are detected by our
 #                                  matcher and fall through to the official resolver
-#   ./e2e.sh -missing           -> a not-found ref falls back, then fails cleanly
+#   ./e2e.sh -missing           -> a not-found ref falls back, then reports a
+#                                  per-id NOT_FOUND on a protocol-valid run
+#   ./e2e.sh -partial           -> one good + one missing id in the SAME batch:
+#                                  values and per-id errors coexist (E1)
 #
 # Add -strict to any command to turn SKIPs into failures (for CI).
 #
@@ -40,7 +44,7 @@ usage() {
 Error: exactly one mode option is required (-strict optional).
 
 Usage: ./e2e.sh (-connect | -serviceaccount | -connect-fallback |
-                 -fixtures | -dupe | -dup-field | -missing) [-strict]
+                 -fixtures | -dupe | -dup-field | -missing | -partial) [-strict]
 
   -connect           Validate the 1Password Connect path
                      (needs OP_CONNECT_HOST and OP_CONNECT_TOKEN in .env)
@@ -53,14 +57,20 @@ Usage: ./e2e.sh (-connect | -serviceaccount | -connect-fallback |
   -fixtures          Exact-value assertions for unsectioned/sectioned/canary
                      references against BOTH backends (must agree).
                      (needs e2e.config.json + fixtures, see FIXTURES.md)
-  -dupe              A duplicate-titled item must fail loudly and must NOT
-                     fall back to the Service Account.
+  -dupe              A duplicate-titled item must surface as a per-id
+                     AMBIGUOUS_DUPLICATE_KEY error and must NOT fall back to
+                     the Service Account.
                      (needs e2e.config.json + fixtures, see FIXTURES.md)
   -dup-field         Two same-labeled unsectioned fields: our matcher must
                      report ambiguity and fall through to the official resolver.
                      (needs e2e.config.json + fixtures, see FIXTURES.md)
-  -missing           A not-found item must fall back, then fail with nonzero
-                     exit and never claim to have served anything.
+  -missing           A not-found item must fall back, then report a per-id
+                     NOT_FOUND on a protocol-valid (exit 0) run and claim no
+                     values for it.
+                     (needs e2e.config.json + fixtures, see FIXTURES.md)
+  -partial           One good and one missing id in the SAME batch: the response
+                     must carry the good id's value AND the missing id's
+                     NOT_FOUND error (E1 partial success).
                      (needs e2e.config.json + fixtures, see FIXTURES.md)
   -strict            Exit nonzero when a case SKIPs (for CI).
 
@@ -92,6 +102,7 @@ for arg in "$@"; do
     -dupe)             set_mode "$arg" "dupe" ;;
     -dup-field)        set_mode "$arg" "dup-field" ;;
     -missing)          set_mode "$arg" "missing" ;;
+    -partial)          set_mode "$arg" "partial" ;;
     *) echo "Error: unknown option '$arg'." >&2; usage; exit 2 ;;
   esac
 done
@@ -245,6 +256,15 @@ expect_id_value() { # expect_id_value <id> <exact expected value>
   local got
   got="$(echo "$RESP" | jq -r --arg id "$1" '.values[$id] // empty')"
   [ "$got" = "$2" ] || fail "value for $1 = '$got', want '$2'"
+}
+expect_id_error_code() { # expect_id_error_code <id> <expected wire code>
+  local got
+  got="$(echo "$RESP" | jq -r --arg id "$1" '.errors[$id].code // empty')"
+  [ "$got" = "$2" ] || fail "error code for $1 = '$got', want '$2'"
+}
+expect_id_absent() { # expect_id_absent <id>  (must NOT be in .values)
+  echo "$RESP" | jq -e --arg id "$1" '.values | has($id) | not' >/dev/null 2>&1 \
+    || { echo "FAIL: id unexpectedly present in .values: $1" >&2; ok=0; }
 }
 
 finish() { # finish <detail-for-pass-line>
@@ -429,18 +449,26 @@ case "$MODE" in
     # The Service Account token must be present for this test to MEAN anything:
     # the whole point is that ambiguity must NOT be rescued by the fallback.
     have_sa_env || hard_skip "service-account token missing in $ENV_FILE (the no-fallback assertion is meaningless without it)"
-    FIX_PAYLOAD="$(mkpayload "op://$VAULT/$DUPE_ITEM/token")"
+    DUPE_REF="op://$VAULT/$DUPE_ITEM/token"
+    FIX_PAYLOAD="$(mkpayload "$DUPE_REF")"
     echo "==> Running '$MODE' (duplicate item titles must surface, all backends configured)"
     run_opexec fallback "$FIX_PAYLOAD"
     show_output
     capture
-    [ "$rc" -ne 0 ] || fail "duplicate-titled item resolved with exit 0 (expected a hard failure)"
-    require "Error retrieving secret"
+    # E1: ambiguity is a per-id outcome now. The run is protocol-valid (exit 0)
+    # and the response must diagnose the id as ambiguous; the M2 guarantee is
+    # that the Service Account is never consulted on ambiguity.
+    [ "$rc" -eq 0 ] || fail "duplicate-titled item run exited $rc (expected exit 0 with a per-id error)"
+    echo "$RESP" | jq -e . >/dev/null 2>&1 || fail "response is not valid JSON"
+    echo "$RESP" | jq -e '.protocolVersion == 1' >/dev/null 2>&1 || fail "protocolVersion is not 1"
+    expect_id_error_code "$DUPE_REF" "AMBIGUOUS_DUPLICATE_KEY"
+    expect_id_absent "$DUPE_REF"
     require "items titled"
+    require "Resolution summary:"
     forbid "falling back to Service Account"
     forbid "Served by: service-account"
     forbid "1Password connected"
-    finish "duplicate title surfaced without fallback"
+    finish "duplicate title surfaced as AMBIGUOUS_DUPLICATE_KEY without fallback"
     ;;
   dup-field)
     command -v jq >/dev/null 2>&1 || hard_skip "jq is not installed"
@@ -450,12 +478,18 @@ case "$MODE" in
     [ -n "$SECTION_ITEM" ] || hard_skip "no fixtures.section_item in $CFG_FILE (see FIXTURES.md)"
     have_connect_env || hard_skip "connect credentials missing in $ENV_FILE"
     have_sa_env || hard_skip "service-account token missing in $ENV_FILE"
-    FIX_PAYLOAD="$(mkpayload "op://$VAULT/$SECTION_ITEM/dup")"
+    DUPFIELD_REF="op://$VAULT/$SECTION_ITEM/dup"
+    FIX_PAYLOAD="$(mkpayload "$DUPFIELD_REF")"
     echo "==> Running '$MODE' (ambiguous field must fall through to the official resolver)"
     run_opexec fallback "$FIX_PAYLOAD"
     show_output
     capture
-    [ "$rc" -ne 0 ] || fail "ambiguous field resolved with exit 0 (expected both resolvers to refuse)"
+    # E1: both resolvers refuse, so the id ends up as a per-id error on an
+    # otherwise protocol-valid (exit 0) run.
+    [ "$rc" -eq 0 ] || fail "ambiguous field run exited $rc (expected exit 0 with a per-id error)"
+    echo "$RESP" | jq -e . >/dev/null 2>&1 || fail "response is not valid JSON"
+    expect_id_error_code "$DUPFIELD_REF" "AMBIGUOUS_DUPLICATE_KEY"
+    expect_id_absent "$DUPFIELD_REF"
     require "more than one field matched"
     require "falling back to Service Account"
     require "1Password connected"
@@ -466,7 +500,7 @@ case "$MODE" in
     require "more than one field matched the secret reference"
     forbid "Served by: connect"
     forbid "Served by: service-account"
-    finish "field ambiguity refused by both resolvers"
+    finish "field ambiguity refused by both resolvers, reported as AMBIGUOUS_DUPLICATE_KEY"
     ;;
   missing)
     command -v jq >/dev/null 2>&1 || hard_skip "jq is not installed"
@@ -474,16 +508,54 @@ case "$MODE" in
     [ -n "$VAULT" ] || hard_skip "no 'vault' in $CFG_FILE (see FIXTURES.md)"
     have_connect_env || hard_skip "connect credentials missing in $ENV_FILE"
     have_sa_env || hard_skip "service-account token missing in $ENV_FILE"
-    FIX_PAYLOAD="$(mkpayload "op://$VAULT/$MISSING_ITEM/field")"
-    echo "==> Running '$MODE' (not-found must fall back, then fail cleanly)"
+    MISSING_REF="op://$VAULT/$MISSING_ITEM/field"
+    FIX_PAYLOAD="$(mkpayload "$MISSING_REF")"
+    echo "==> Running '$MODE' (not-found must fall back, then report NOT_FOUND per-id)"
     run_opexec fallback "$FIX_PAYLOAD"
     show_output
     capture
-    [ "$rc" -ne 0 ] || fail "not-found reference resolved with exit 0 (expected a hard failure)"
+    # E1: a genuinely missing reference is a per-id NOT_FOUND on a
+    # protocol-valid (exit 0) run; it must claim no values.
+    [ "$rc" -eq 0 ] || fail "not-found reference run exited $rc (expected exit 0 with a per-id NOT_FOUND)"
+    echo "$RESP" | jq -e . >/dev/null 2>&1 || fail "response is not valid JSON"
+    expect_id_error_code "$MISSING_REF" "NOT_FOUND"
+    expect_id_absent "$MISSING_REF"
     require "no item titled"
     require "falling back to Service Account"
     require "1Password connected"
     forbid "Served by:"
-    finish "not-found fell back and failed cleanly"
+    finish "not-found fell back and reported NOT_FOUND"
+    ;;
+  partial)
+    command -v jq >/dev/null 2>&1 || hard_skip "jq is not installed"
+    VAULT="$(cfg '.vault')"
+    [ -n "$VAULT" ] || hard_skip "no 'vault' in $CFG_FILE (see FIXTURES.md)"
+    SECTION_ITEM="$(cfg '.fixtures.section_item')"
+    [ -n "$SECTION_ITEM" ] || hard_skip "no fixtures.section_item in $CFG_FILE (see FIXTURES.md)"
+    have_connect_env || hard_skip "connect credentials missing in $ENV_FILE"
+    have_sa_env || hard_skip "service-account token missing in $ENV_FILE"
+    EXP_CANARY="$(cfg '.expected.canary')"; [ -n "$EXP_CANARY" ] || EXP_CANARY="opexec-fixture-v1"
+    # E1's core promise: one healthy id and one missing id in the SAME batch.
+    # The good id must be served (by Connect, never re-fetched on the
+    # fallback) while the missing id is reported as a per-id NOT_FOUND.
+    GOOD_REF="op://$VAULT/$SECTION_ITEM/marker"
+    BAD_REF="op://$VAULT/$MISSING_ITEM/field"
+    FIX_PAYLOAD="$(mkpayload "$GOOD_REF" "$BAD_REF")"
+    echo "==> Running '$MODE' (values and per-id errors must coexist in one response)"
+    run_opexec fallback "$FIX_PAYLOAD"
+    show_output
+    capture
+    [ "$rc" -eq 0 ] || fail "mixed batch exited $rc (expected exit 0)"
+    echo "$RESP" | jq -e . >/dev/null 2>&1 || fail "response is not valid JSON"
+    echo "$RESP" | jq -e '.protocolVersion == 1' >/dev/null 2>&1 || fail "protocolVersion is not 1"
+    expect_id_value "$GOOD_REF" "$EXP_CANARY"
+    expect_id_error_code "$BAD_REF" "NOT_FOUND"
+    expect_id_absent "$BAD_REF"
+    require "no item titled"
+    require "falling back to Service Account"
+    require "1Password connected"
+    require "Resolution summary: connect=1, service-account=0, errors=1 of 2 ids"
+    forbid "Served by:"
+    finish "partial batch served the good id and reported NOT_FOUND for the bad one"
     ;;
 esac

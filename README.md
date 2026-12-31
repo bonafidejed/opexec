@@ -85,6 +85,7 @@ This program refers to secrets by their 1Password "reference." You can get the 1
 
 ### A Bit about the OpenClaw SecretRef
 By default this takes JSON on the standard input, looks up the secret information, and provides a JSON response back. This is all defined by OpenClaw, see https://docs.openclaw.ai/gateway/secrets#secretref-contract. For your reference (not used by the project) relevent payloads are stored in this project in `payloads/example_request_payload.json` and `payloads/example_response_payload.json` repsectively.
+  * A reference that cannot be resolved does not fail the whole run: the response carries the healthy ids in `values` and names each failed id in `errors` with a contract code (`NOT_FOUND`, `AMBIGUOUS_DUPLICATE_KEY`, or an opaque code for everything OpenClaw has no presentation for). Only a backend-level failure (unreachable server, bad credentials, blown deadline) exits nonzero. Codes are the only thing on the wire; the full diagnosis goes to stderr and `opexec.log`.
   * As mentioned earlier, not all OpenClaw configuration values are eligable for a SecretRef, so see https://docs.openclaw.ai/reference/secretref-credential-surface for more information.
 
 ### Payloads for Development and Testing
@@ -152,7 +153,8 @@ of failing, so a fresh fork stays green until you set fixtures up; add
 `-strict` to make skips fail in CI.
 ```
 ./e2e.sh -fixtures           # exact values, both backends must agree
-./e2e.sh -dupe               # duplicate item titles must fail loudly (no fallback)
+./e2e.sh -dupe               # duplicate item titles -> per-id AMBIGUOUS_DUPLICATE_KEY, no fallback
 ./e2e.sh -dup-field          # duplicate field labels fall through to the official resolver
-./e2e.sh -missing            # not-found falls back, then exits nonzero
+./e2e.sh -missing            # not-found falls back, then reports per-id NOT_FOUND
+./e2e.sh -partial            # one good + one missing id: values and errors coexist
 ```

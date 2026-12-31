@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -129,11 +132,12 @@ func TestShouldFallbackToServiceAccount(t *testing.T) {
 	}
 }
 
-// TestConnectResolutionClassification proves the M2 wiring against a stub
-// Connect server: duplicate vault/item titles are surfaced as ambiguity with
-// no Service Account fallback (so the resolver can never silently pick one),
-// while zero-match title lookups still fall back, ID-shaped parts resolve
-// directly, and unique titles resolve normally.
+// TestConnectResolutionClassification proves the M2+E1 wiring against a stub
+// Connect server: duplicate vault/item titles surface per-id as ambiguity
+// errors with no Service Account fallback eligibility (so the resolver can
+// never silently pick one), while zero-match title lookups stay per-id AND
+// fallback-eligible, ID-shaped parts resolve directly, and unique titles
+// resolve normally. None of these reference-shaped failures abort the batch.
 func TestConnectResolutionClassification(t *testing.T) {
 	var (
 		vaultID  = strings.Repeat("a", 26)
@@ -229,62 +233,95 @@ func TestConnectResolutionClassification(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 
-			vals, err := GetSecretFromConnect(ctx, tc.refs)
+			out, batchErr := GetSecretFromConnect(ctx, tc.refs)
 			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("GetSecretFromConnect() err = %v, want %v", err, tc.wantErr)
+				if batchErr != nil {
+					t.Fatalf("GetSecretFromConnect() batch err = %v, want nil (reference-shaped failures must stay per-id)", batchErr)
 				}
-				if got := shouldFallbackToServiceAccount(err); got != tc.wantFall {
-					t.Fatalf("fallback classification = %v, want %v (err=%v)", got, tc.wantFall, err)
+				idErr, ok := out.Errors[tc.refs[0]]
+				if !ok || !errors.Is(idErr, tc.wantErr) {
+					t.Fatalf("GetSecretFromConnect() per-id error for %q = %v (present:%v), want %v", tc.refs[0], idErr, ok, tc.wantErr)
+				}
+				if len(out.Values) != 0 {
+					t.Errorf("unexpected values on error case: %v", out.Values)
+				}
+				if got := shouldFallbackToServiceAccount(idErr); got != tc.wantFall {
+					t.Fatalf("fallback classification = %v, want %v (err=%v)", got, tc.wantFall, idErr)
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("GetSecretFromConnect() unexpected error: %v", err)
+			if batchErr != nil {
+				t.Fatalf("GetSecretFromConnect() unexpected batch error: %v", batchErr)
 			}
-			if got := vals[tc.refs[0]]; got != tc.wantVal {
-				t.Errorf("vals[%q] = %q, want %q", tc.refs[0], got, tc.wantVal)
+			if got := out.Values[tc.refs[0]]; got != tc.wantVal {
+				t.Errorf("values[%q] = %q, want %q", tc.refs[0], got, tc.wantVal)
 			}
 		})
 	}
 }
 
-// TestConnectErrorClassificationIntegration proves the full wiring: a real
-// GetSecretFromConnect failure against a stub Connect server is classified the
-// way M1 intends (500 -> fall back, 404 -> surface).
+// TestConnectErrorClassificationIntegration proves the full E1 wiring for
+// structured Connect HTTP failures against a stub server: a 500 is
+// backend-level (batch error, whole-batch fallback eligible, exactly as
+// pre-E1), while a 404 on one reference is collected per-id as NOT_FOUND,
+// keeps the batch alive, and is never fallback-eligible.
 func TestConnectErrorClassificationIntegration(t *testing.T) {
-	tests := []struct {
-		name       string
-		statusCode int
-		wantFall   bool
-	}{
-		{"server error 500 falls back", http.StatusInternalServerError, true},
-		{"not found 404 surfaces", http.StatusNotFound, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(tc.statusCode)
-				fmt.Fprintf(w, `{"status": %d, "message": "stub"}`, tc.statusCode)
-			}))
-			defer srv.Close()
+	t.Run("server error 500 aborts the batch and falls back", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"status": 500, "message": "stub"}`)
+		}))
+		defer srv.Close()
 
-			t.Setenv("OP_CONNECT_HOST", srv.URL)
-			t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+		t.Setenv("OP_CONNECT_HOST", srv.URL)
+		t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 
-			_, err := GetSecretFromConnect(ctx, []string{"op://Vault/Item/field"})
-			if err == nil {
-				t.Fatalf("expected an error from a %d response, got nil", tc.statusCode)
-			}
-			if got := shouldFallbackToServiceAccount(err); got != tc.wantFall {
-				t.Fatalf("classification for %d = fallback:%v, want %v (err=%v)", tc.statusCode, got, tc.wantFall, err)
-			}
-		})
-	}
+		_, err := GetSecretFromConnect(ctx, []string{"op://Vault/Item/field"})
+		if err == nil {
+			t.Fatal("expected a batch error from a 500 response, got nil")
+		}
+		if !shouldFallbackToServiceAccount(err) {
+			t.Fatalf("batch error should be fallback-eligible (err=%v)", err)
+		}
+	})
+
+	t.Run("not found 404 is a per-id NOT_FOUND", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"status": 404, "message": "stub"}`)
+		}))
+		defer srv.Close()
+
+		t.Setenv("OP_CONNECT_HOST", srv.URL)
+		t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		refs := []string{"op://Vault/Item/field"}
+		out, batchErr := GetSecretFromConnect(ctx, refs)
+		if batchErr != nil {
+			t.Fatalf("a per-reference 404 must not abort the batch, got %v", batchErr)
+		}
+		idErr, ok := out.Errors[refs[0]]
+		if !ok {
+			t.Fatalf("expected a per-id error for %q, got %+v", refs[0], out)
+		}
+		if code := errorCodeFor(idErr); code != errCodeNotFound {
+			t.Fatalf("errorCodeFor(404) = %s, want %s", code, errCodeNotFound)
+		}
+		if shouldFallbackToServiceAccount(idErr) {
+			t.Fatal("a reference-level 404 must not be rescued by the Service Account")
+		}
+		if isConnectInfraFailure(idErr) {
+			t.Fatal("a reference-level 404 must not classify as backend infra failure")
+		}
+	})
 }
 
 func TestParseReference(t *testing.T) {
@@ -577,5 +614,268 @@ func TestDecodeRequest(t *testing.T) {
 				t.Error("IDs empty for a valid envelope")
 			}
 		})
+	}
+}
+
+// TestErrorCodeFor pins the E1 sentinel/text -> wire-code mapping.
+func TestErrorCodeFor(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"invalid reference", fmt.Errorf("ctx: %w", errReferenceInvalid), errCodeInvalidReference},
+		{"field not found", errFieldNotFound, errCodeNotFound},
+		{"vault not found", errVaultNotFound, errCodeNotFound},
+		{"item not found", errItemNotFound, errCodeNotFound},
+		{"field ambiguous", errFieldAmbiguous, errCodeAmbiguous},
+		{"vault ambiguous", errVaultAmbiguous, errCodeAmbiguous},
+		{"item ambiguous wrapped", fmt.Errorf("OP Connect ...: %w", errItemAmbiguous), errCodeAmbiguous},
+		{"connect 404", &connectop.Error{StatusCode: http.StatusNotFound, Message: "gone"}, errCodeNotFound},
+		{"connect 400", &connectop.Error{StatusCode: http.StatusBadRequest, Message: "bad"}, errCodeInvalidReference},
+		// Service Account texts pinned verbatim from live 2026-12-30 runs.
+		{"sa missing item", errors.New("error resolving secret reference: no item matched the secret reference query"), errCodeNotFound},
+		{"sa missing field", errors.New("error resolving secret reference: the specified field cannot be found within the item"), errCodeNotFound},
+		{"sa ambiguous field", errors.New("error resolving secret reference: more than one field matched the secret reference"), errCodeAmbiguous},
+		{"sa unknown text is opaque", errors.New("error resolving secret reference: something nobody has seen"), errCodeProviderError},
+		{"unknown error is opaque", errors.New("brand new failure"), errCodeProviderError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := errorCodeFor(tt.err); got != tt.want {
+				t.Fatalf("errorCodeFor(%v) = %s, want %s", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestClassifySAError pins the Service Account text classifier in isolation:
+// recognized official-resolver phrasings map to displayable codes; anything
+// else returns "" (the caller falls back to the hidden PROVIDER_ERROR), so
+// upstream wording drift degrades quietly on the wire but is caught by the
+// e2e per-id code assertions.
+func TestClassifySAError(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want string
+	}{
+		{"missing item", "error resolving secret reference: no item matched the secret reference query", errCodeNotFound},
+		{"missing field", "error resolving secret reference: the specified field cannot be found within the item", errCodeNotFound},
+		{"ambiguous field", "error resolving secret reference: more than one field matched the secret reference", errCodeAmbiguous},
+		{"unrecognized", "error resolving secret reference: vault unavailable", ""},
+		{"empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifySAError(errors.New(tt.text)); got != tt.want {
+				t.Fatalf("classifySAError(%q) = %q, want %q", tt.text, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestIDsNeedingFallback pins the E1 per-id fallback selection: only
+// policy-eligible ids retry, and the retry order follows the requested id
+// order (deterministic logs), not map iteration order.
+func TestIDsNeedingFallback(t *testing.T) {
+	const (
+		refA = "op://Kai/ItemA/token"   // item not found  -> retry
+		refB = "op://Kai/dupe/token"    // item ambiguous  -> never
+		refC = "not-a-reference"        // invalid syntax  -> never
+		refD = "op://Kai/ItemD/field"   // field not found -> retry
+		refE = "op://Kai/ItemE/missing" // already resolved by Connect
+	)
+	out := newBackendOutcome()
+	out.recordError(refA, fmt.Errorf("no item titled: %w", errItemNotFound), "connect")
+	out.recordError(refB, fmt.Errorf("2 items titled: %w", errItemAmbiguous), "connect")
+	out.recordError(refC, fmt.Errorf("bad ref: %w", errReferenceInvalid), "connect")
+	out.recordError(refD, fmt.Errorf("no field: %w", errFieldNotFound), "connect")
+	out.recordValue(refE, "ok", "connect")
+
+	ordered := []string{refD, refA, refC, refE, refB}
+	got := out.idsNeedingFallback(ordered)
+	want := []string{refD, refA}
+	if len(got) != len(want) {
+		t.Fatalf("idsNeedingFallback() = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("idsNeedingFallback()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// TestIsConnectInfraFailure pins the per-id vs backend-level split that keeps
+// the dead-server batch fallback (and its provenance line) alive while a
+// single bad id stays per-id.
+func TestIsConnectInfraFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"sentinel item not found is per-id", errItemNotFound, false},
+		{"sentinel ambiguity is per-id", fmt.Errorf("wrapped: %w", errItemAmbiguous), false},
+		{"invalid reference is per-id", errReferenceInvalid, false},
+		{"connect 404 is per-id", &connectop.Error{StatusCode: http.StatusNotFound}, false},
+		{"connect 400 is per-id", &connectop.Error{StatusCode: http.StatusBadRequest}, false},
+		{"connect 401 is infra", &connectop.Error{StatusCode: http.StatusUnauthorized}, true},
+		{"connect 403 is infra", &connectop.Error{StatusCode: http.StatusForbidden}, true},
+		{"connect 500 is infra", &connectop.Error{StatusCode: http.StatusInternalServerError}, true},
+		{"deadline is infra", context.DeadlineExceeded, true},
+		{"transport is infra", &url.Error{Op: "Get", URL: "http://connect", Err: errors.New("connection refused")}, true},
+		{"unknown is infra", errors.New("brand new failure"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isConnectInfraFailure(tt.err); got != tt.want {
+				t.Fatalf("isConnectInfraFailure(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLogProvenance pins the E1 provenance contract: exact "Served by:"
+// lines only for all-served single-backend runs (the e2e suite greps those
+// strings); anything partial or errored gets the summary line instead.
+func TestLogProvenance(t *testing.T) {
+	capture := func(o backendOutcome) string {
+		var buf bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(old)
+		logProvenance(o)
+		return buf.String()
+	}
+
+	all := newBackendOutcome()
+	all.recordValue("op://A/B/C", "1", "connect")
+	all.recordValue("op://A/B/D", "2", "connect")
+	if got, want := capture(all), "Served by: connect\n"; !strings.Contains(got, want) {
+		t.Fatalf("all-connect provenance = %q, want line %q", got, want)
+	}
+
+	sa := newBackendOutcome()
+	sa.recordValue("op://A/B/C", "1", "service-account")
+	if got, want := capture(sa), "Served by: service-account\n"; !strings.Contains(got, want) {
+		t.Fatalf("all-SA provenance = %q, want line %q", got, want)
+	}
+
+	mixed := newBackendOutcome()
+	mixed.recordValue("op://A/B/C", "1", "connect")
+	mixed.recordValue("op://A/B/D", "2", "service-account")
+	if got, want := capture(mixed), "Resolution summary: connect=1, service-account=1, errors=0 of 2 ids\n"; !strings.Contains(got, want) {
+		t.Fatalf("mixed provenance = %q, want line %q", got, want)
+	}
+
+	errored := newBackendOutcome()
+	errored.recordValue("op://A/B/C", "1", "connect")
+	errored.recordError("op://A/B/Bad", errItemNotFound, "service-account")
+	if got, want := capture(errored), "Resolution summary: connect=1, service-account=0, errors=1 of 2 ids\n"; !strings.Contains(got, want) {
+		t.Fatalf("errored provenance = %q, want line %q", got, want)
+	}
+	// A pure run that contains errors must never claim a "Served by:" line.
+	if strings.Contains(capture(errored), "Served by:") {
+		t.Fatal("errored run must not emit a Served by line")
+	}
+}
+
+// TestResponseMarshaling pins the exact E1 wire shape: errors omitted when
+// empty; when present it is {id: {code}} only (no message field on the
+// wire); values and errors coexist for partial success. encoding/json sorts
+// map keys, so single-key expectations are byte-stable.
+func TestResponseMarshaling(t *testing.T) {
+	t.Run("no errors omits the key", func(t *testing.T) {
+		data, err := json.Marshal(Response{ProtocolVersion: 1, Values: map[string]string{"op://A/B/C": "v"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `{"protocolVersion":1,"values":{"op://A/B/C":"v"}}`
+		if string(data) != want {
+			t.Fatalf("marshaled = %s, want %s", data, want)
+		}
+	})
+	t.Run("values and errors coexist", func(t *testing.T) {
+		data, err := json.Marshal(Response{
+			ProtocolVersion: 1,
+			Values:          map[string]string{"op://A/B/C": "v"},
+			Errors:          map[string]ResponseError{"op://A/B/Bad": {Code: errCodeNotFound}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `{"protocolVersion":1,"values":{"op://A/B/C":"v"},"errors":{"op://A/B/Bad":{"code":"NOT_FOUND"}}}`
+		if string(data) != want {
+			t.Fatalf("marshaled = %s, want %s", data, want)
+		}
+	})
+}
+
+// TestGetSecretFromConnectMixedBatch proves E1's core promise against a stub
+// server: one ambiguous item in a batch does NOT poison the healthy id; the
+// good value and the bad id's per-id error coexist in one pass.
+func TestGetSecretFromConnectMixedBatch(t *testing.T) {
+	// Exactly 26 lowercase alphanumerics: the SDK's isValidUUID is
+	// ^[a-z0-9]{26}$ and a wrong-length ID sends GetItem into a
+	// title-lookup fallback loop.
+	var (
+		vaultID = strings.Repeat("v", 26)
+		itemID  = strings.Repeat("i", 26)
+		itemID2 = strings.Repeat("j", 26)
+		itemID3 = strings.Repeat("k", 26)
+	)
+	routes := map[string]string{
+		"/v1/vaults":                                  `[{"id":"` + vaultID + `","title":"Kai"}]`,
+		"/v1/vaults/" + vaultID + "/items":            `[{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"}}]`,
+		"/v1/vaults/" + vaultID + "/items/" + itemID:  `{"id":"` + itemID + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"hostname","value":"good"}]}`,
+		"/v1/vaults/" + vaultID + "/items/" + itemID2: `{"id":"` + itemID2 + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"token","value":"one"}]}`,
+		"/v1/vaults/" + vaultID + "/items/" + itemID3: `{"id":"` + itemID3 + `","vault":{"id":"` + vaultID + `"},"fields":[{"label":"token","value":"two"}]}`,
+	}
+	dupeList := `[{"id":"` + itemID2 + `","vault":{"id":"` + vaultID + `"}},{"id":"` + itemID3 + `","vault":{"id":"` + vaultID + `"}}]`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The SDK queries title lookups as /v1/vaults/<id>/items?filter=title
+		// eq "..." ; the duplicate-titled lookup returns two hits.
+		if r.URL.Path == "/v1/vaults/"+vaultID+"/items" && strings.Contains(r.URL.Query().Get("filter"), `"dupe"`) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, dupeList)
+			return
+		}
+		body, ok := routes[r.URL.Path]
+		if !ok {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"status": 404, "message": "unhandled route"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	defer srv.Close()
+
+	t.Setenv("OP_CONNECT_HOST", srv.URL)
+	t.Setenv("OP_CONNECT_TOKEN", "dummy-token")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	refs := []string{"op://Kai/good/hostname", "op://Kai/dupe/token"}
+	out, batchErr := GetSecretFromConnect(ctx, refs)
+	if batchErr != nil {
+		t.Fatalf("one bad id must not abort the batch: %v", batchErr)
+	}
+	if got := out.Values[refs[0]]; got != "good" {
+		t.Errorf("healthy id value = %q, want %q (bad id poisoned the batch?)", got, "good")
+	}
+	idErr, ok := out.Errors[refs[1]]
+	if !ok || !errors.Is(idErr, errItemAmbiguous) {
+		t.Fatalf("bad id per-id error = %v (present:%v), want errItemAmbiguous", idErr, ok)
+	}
+	// And the M2 guarantee: the ambiguous id is not quietly rescued.
+	if shouldFallbackToServiceAccount(idErr) {
+		t.Fatal("item ambiguity must never be fallback-eligible")
+	}
+	if code := errorCodeFor(idErr); code != errCodeAmbiguous {
+		t.Fatalf("errorCodeFor(ambiguity) = %s, want %s", code, errCodeAmbiguous)
 	}
 }

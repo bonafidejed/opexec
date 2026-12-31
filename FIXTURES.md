@@ -1,6 +1,6 @@
 # Live e2e fixtures
 
-The `-fixtures`, `-dupe`, `-dup-field`, and `-missing` modes of `e2e.sh`
+The `-fixtures`, `-dupe`, `-dup-field`, `-missing`, and `-partial` modes of `e2e.sh`
 exercise tricky reference shapes (duplicate titles, sections, ambiguous
 fields, missing items) against **real** 1Password. They need a few
 throwaway items and one config file. Until those exist, those modes
@@ -23,7 +23,8 @@ Two separate items, both titled exactly `opexec-dupe`:
 | second `opexec-dupe` | `token` | `fixture-two` |
 
 These exist so `op://<vault>/opexec-dupe/token` is genuinely ambiguous.
-The suite asserts opexec **fails loudly** instead of silently picking one.
+The suite asserts opexec reports the id as `AMBIGUOUS_DUPLICATE_KEY`
+instead of silently picking one (and never consults the fallback).
 
 ### Item 3: `opexec-fields` (one item)
 
@@ -49,8 +50,9 @@ Why this shape:
 
 ### Never create this name
 
-`opexec-no-such-item` must never exist in the vault; the `-missing` mode
-references it to prove not-found falls back and then fails cleanly.
+`opexec-no-such-item` must never exist in the vault; the `-missing` and
+`-partial` modes reference it to prove not-found falls back and then
+reports a per-id `NOT_FOUND`.
 
 ## 2. Configure your run
 
@@ -87,9 +89,10 @@ Copy `e2e.config.sample.json` to `e2e.config.json` (gitignored) and adjust:
 
 ```bash
 ./e2e.sh -fixtures      # exact values, 3-part + 4-part refs, both backends agree
-./e2e.sh -dupe          # duplicate item titles must surface, never fall back
+./e2e.sh -dupe          # duplicate item titles -> per-id AMBIGUOUS_DUPLICATE_KEY, never falls back
 ./e2e.sh -dup-field     # duplicate field labels fall back to the official resolver
-./e2e.sh -missing       # not-found falls back, then fails cleanly (nonzero exit)
+./e2e.sh -missing       # not-found falls back, then reports per-id NOT_FOUND
+./e2e.sh -partial       # one good + one missing id: values and errors coexist
 ```
 
 The core modes (`-connect`, `-serviceaccount`, `-connect-fallback`) read
