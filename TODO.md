@@ -30,7 +30,13 @@ N6 was considered and deliberately rejected (see Rejected).
   - Fall back: our field-matching failures (the official Resolve may succeed where our
     heuristic mis-fires), Connect 401/403 (bad Connect creds), Connect >=500, ctx
     deadline/cancel, and unknown/transport errors (default = resilient).
-  - Surface (no fallback): malformed reference, and Connect 404/400 (reference problem).
+    UPDATE 2026-12-31 (maintainer-confirmed, commit 8122b32): Connect 404 also
+    falls back. Connect tokens are vault-scoped and can lag cloud edits, so a
+    404 is often Connect blindness rather than a bad reference - the same class
+    as errItemNotFound, which was always fallback-eligible. A 404 stays
+    reference-shaped: isConnectInfraFailure(404) = false, so it is collected
+    per-id and can never abort the batch.
+  - Surface (no fallback): malformed reference, and Connect 400 (reference problem).
   - main logs provenance: "Served by: connect" / "Served by: service-account" /
     "Connect failed (...); falling back..." + "Served by: service-account (Connect had failed)".
   - Tests: TestShouldFallbackToServiceAccount (table), TestConnectErrorClassificationIntegration
@@ -143,7 +149,9 @@ N6 was considered and deliberately rejected (see Rejected).
 
 - E1 - Per-id errors per the SecretRef contract: one bad id no longer
   poisons the batch. Both backends now return a backendOutcome (per-id
-  Values/Errors + a BatchErr for backend-level failures); main orchestrates
+  Values/Errors; backend-level failures come back as the function's separate
+  error return - the initially drafted BatchErr field was dead code and has
+  been removed); main orchestrates
   the Connect pass, logs each per-id failure with full detail, retries ONLY
   the failed, policy-eligible ids against the Service Account (proven by the
   "Connect left N of M id(s)" line and the -partial mode), and emits
@@ -174,6 +182,27 @@ N6 was considered and deliberately rejected (see Rejected).
   (good + missing in one batch: value and NOT_FOUND coexist). 8/8 modes
   verified live (2026-12-30). Docs: README SecretRef section,
   payloads/example_response_payload.json, FIXTURES.md, e2e.sh usage.
+
+- Post-E1 hardening (2026-12-30/31, second-agent review, commits 8122b32 +
+  693b5d9; maintainer-verified and confirmed):
+  - Standalone Connect now gets the FULL -timeout budget; the 3/5 cap applies
+    only when a Service Account fallback actually exists (was silently
+    cutting Connect-only setups to 5.4s of 9s).
+  - A blown ctx during the SA path's Resolve is a batch error (exit 1), not a
+    laundered per-id PROVIDER_ERROR with exit 0.
+  - parseReference rejects empty/whitespace path segments (op://V/I/,
+    op://V/I//field, etc.), closing two silent-wrong-resolution paths;
+    TestParseReference re-pinned accordingly.
+  - normalizeRefs deduplicates ids in first-seen order (no redundant Resolve
+    calls or duplicate log lines for repeated ids).
+  - Connect 404 is fallback-eligible (see the M1 UPDATE note).
+  - mergeSAFallback: if the SA fallback dies but Connect already resolved at
+    least one secret, the healthy secrets are kept and the retried ids carry
+    the SA failure per-id (exit 0); with zero resolved values it still exits 1.
+  - Dead backendOutcome fields (BatchErr, saAttempt) removed.
+  - README rewritten for accuracy (standalone Connect, exit-with-no-JSON on
+    blown -timeout, setup/CLI reference, contributor notes). Unit suite (117
+    subtests) + all 8 e2e modes verified green after the changes.
 
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
