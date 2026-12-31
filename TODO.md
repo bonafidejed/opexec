@@ -2,8 +2,8 @@
 
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
-As of this writing, H1, H2, M1, M2, M3, M4, L1, L2, L3, L4, L5, N1 are done
-and V1 is verified correct; everything else is deferred.
+As of this writing, H1, H2, M1, M2, M3, M4, L1, L2, L3, L4, L5, N1, N3, N4,
+N5 are done and V1 is verified correct; everything else is deferred.
 
 ---
 
@@ -125,6 +125,22 @@ and V1 is verified correct; everything else is deferred.
     The local OpenClaw config sets timeoutMs: 10000, so we are safe, but a
     forker who omits it will be killed at 5s. Worth a README note in the L-batch.
 
+- N3/N4/N5 - cosmetic polish (bundled):
+  - N3: field-not-found error reworded from "OP Connect the [section/]field
+    does not exist on %s" (placeholder syntax leaked into production) to
+    "OP Connect could not find the requested field on the item for %s". The
+    ambiguous sibling was left alone (e2e asserts on it; it already read
+    fine). No test asserted the old wording.
+  - N4: dropped the stray trailing \n in the two log.Printf calls (the log
+    package already appends one, so each produced a blank line in stderr and
+    opexec.log); the arg-less "Got the secret values." Printf became Println.
+  - N5: removed main()'s early "var err error"; err is now declared at first
+    use (rawInput read), and the log-file block's f, err := is a plain
+    idiomatic block-local.
+  - README: warns that OpenClaw's exec timeoutMs DEFAULTS TO 5000 while
+    opexec -timeout defaults to 9s; dropping the config line gets opexec
+    killed mid-retrieval at 5s.
+
 - Testing / tooling
   - opexec_test.go: Connect timeout + cancel (H2), classifier table, integration.
   - e2e.sh: -connect, -serviceaccount, and -connect-fallback end-to-end validation
@@ -146,11 +162,6 @@ and V1 is verified correct; everything else is deferred.
 (none remaining)
 
 ### Nits / build hygiene
-- N3 - Reword confusing error string: "OP Connect the [section/]field does not exist on".
-- N4 - Drop the extra trailing newline in log.Printf calls (it stacks on top of the newline
-  the log package already appends), which produces blank lines.
-- N5 - Clean up "var err error" in main (declared early, first used much later; the log-file
-  f, err := shadows it). Declare at first use.
 - N6 - Optional parallel resolution. Resolution is sequential; refs could be resolved with
   bounded goroutines + ctx for latency on large batches.
 
@@ -158,11 +169,12 @@ and V1 is verified correct; everything else is deferred.
 
 ## Suggested next batch
 One commit at a time:
-1. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
-   commit), plus the README note about exec timeoutMs defaulting to 5000.
-2. E1 (see Documentation discoveries) - per-id errors object with
+1. E1 (see Documentation discoveries) - per-id errors object with
    NOT_FOUND / AMBIGUOUS_DUPLICATE_KEY codes; medium-sized design change.
-3. Optional N6 (bounded parallel resolution).
+   Questions queued: exit-code policy for partial success, code mapping,
+   how per-id failures interact with the SA fallback, e2e re-assertions.
+2. Optional N6 (bounded parallel resolution) - recommend skipping unless
+   real batch latency is ever observed.
 
 Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified
 live; -dup-field pinned from observation (BOTH resolvers refuse ambiguous field

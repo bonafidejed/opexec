@@ -57,6 +57,8 @@ Then add the following lines into the config and put in the value for `<your-abs
 ... more JSON
 ```
 
+**Keep the `"timeoutMs": 10000` line.** OpenClaw's exec `timeoutMs` defaults to **5000**, while opexec's own `-timeout` (its overall retrieval deadline) defaults to 9 seconds. If you drop the line, OpenClaw will kill opexec 5 seconds in — mid-retrieval — whenever 1Password is slow. If you raise opexec's `-timeout`, keep `timeoutMs` above it (opexec deliberately finishes and errors out before its own deadline so OpenClaw gets a clean JSON failure instead of a SIGKILL).
+
 Now you're ready to use the secrets provider. NOTE -- not all OpenClaw configuration values are eligable for a SecretRef, so see https://docs.openclaw.ai/reference/secretref-credential-surface for more information.
 
 At the right place in your file, udpate a line to look like this. (You need to customize the key and the value to suit that particular part of your config.)

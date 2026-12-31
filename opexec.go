@@ -278,7 +278,7 @@ func GetSecretFromConnect(ctx context.Context, refs []string) (map[string]string
 		field, ferr := findMatchingField(item, parsed)
 		if ferr != nil {
 			if errors.Is(ferr, errFieldNotFound) {
-				return vals, fmt.Errorf("OP Connect the [section/]field does not exist on %s: %w", ref, ferr)
+				return vals, fmt.Errorf("OP Connect could not find the requested field on the item for %s: %w", ref, ferr)
 			}
 			return vals, fmt.Errorf("OP Connect more than one field matched %s: %w", ref, ferr)
 		}
@@ -411,8 +411,6 @@ func normalizeRefs(req Request) []string {
 }
 
 func main() {
-	var err error
-
 	log.SetOutput(os.Stderr)
 	logToFile := flag.Bool("file", false, "write logs to opexec.log in addition to stderr")
 	timeout := flag.Duration("timeout", 9*time.Second, "overall deadline for secret retrieval; keep below OpenClaw timeoutMs")
@@ -437,7 +435,7 @@ func main() {
 		log.Fatalf("Failed to read standard input: %v", err)
 	}
 
-	log.Printf("Raw input received: %s\n", string(rawInput))
+	log.Printf("Raw input received: %s", string(rawInput))
 
 	req, err := decodeRequest(rawInput)
 	if err != nil {
@@ -449,7 +447,7 @@ func main() {
 	}
 	refs := normalizeRefs(req)
 
-	log.Printf("Found out the list of References is : %s\n", refs)
+	log.Printf("Found out the list of References is : %s", refs)
 
 	haveConnect := os.Getenv("OP_CONNECT_HOST") != "" && os.Getenv("OP_CONNECT_TOKEN") != ""
 	haveSA := os.Getenv("OP_SERVICE_ACCOUNT_TOKEN") != ""
@@ -486,7 +484,7 @@ func main() {
 		log.Fatalf("Error retrieving secret: %s", err)
 	}
 
-	log.Printf("Got the secret values.")
+	log.Println("Got the secret values.")
 
 	resp := Response{
 		ProtocolVersion: req.ProtocolVersion,
