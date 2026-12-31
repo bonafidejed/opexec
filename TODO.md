@@ -2,8 +2,8 @@
 
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
-As of this writing, H1, H2, M1, M2, M3, M4, L2, L3, N1 are done and V1 is
-verified correct; everything else is deferred.
+As of this writing, H1, H2, M1, M2, M3, M4, L1, L2, L3, L4, L5, N1 are done
+and V1 is verified correct; everything else is deferred.
 
 ---
 
@@ -97,6 +97,20 @@ verified correct; everything else is deferred.
   TestNormalizeRefs (5 cases) + direct-binary probes (padded ref resolved with
   canonical keys; no-ids and blank-id requests refused exit 1).
 
+- L5 - Request JSON is parsed strictly via decodeRequest() (json.Decoder +
+  DisallowUnknownFields + trailing-data guard): unknown fields, typos like
+  "id" for "ids", and future/foreign fields are rejected by NAME at parse
+  time, before credentials or network. Decision (maintainer): hard-reject over
+  tolerate-and-warn - answering a request containing directives we do not
+  understand risks quietly not honoring caller-requested behavior; additive
+  protocol changes are supposed to bump protocolVersion, which L1 already
+  polices. Caveat commented: encoding/json field matching is case-insensitive,
+  so foreign NAMES are caught but odd casing still binds. One deliberate
+  wording change: truncated JSON now reports "unexpected EOF" (Decoder)
+  instead of "unexpected end of JSON input" (Unmarshal); pinned in test.
+  Tests: TestDecodeRequest (11 cases) + direct-binary probes (typo id,
+  unknown field, trailing document all exit 1).
+
 - Documentation discoveries (docs.openclaw.ai SecretRef contract, 2026-12-30):
   - V1 further confirmed from source: response values are keyed by the request
     id string (the docs example keys by config path only because that is what
@@ -129,8 +143,7 @@ verified correct; everything else is deferred.
 ## Deferred backlog
 
 ### Low
-- L5 - Reject unknown fields in the request JSON. Use json.Decoder.DisallowUnknownFields()
-  so contract drift is noticed instead of silently accepted.
+(none remaining)
 
 ### Nits / build hygiene
 - N3 - Reword confusing error string: "OP Connect the [section/]field does not exist on".
@@ -145,12 +158,11 @@ verified correct; everything else is deferred.
 
 ## Suggested next batch
 One commit at a time:
-1. L5 - json.Decoder DisallowUnknownFields (contract drift fails loudly).
-2. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
+1. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
    commit), plus the README note about exec timeoutMs defaulting to 5000.
-3. E1 (see Documentation discoveries) - per-id errors object with
+2. E1 (see Documentation discoveries) - per-id errors object with
    NOT_FOUND / AMBIGUOUS_DUPLICATE_KEY codes; medium-sized design change.
-4. Optional N6 (bounded parallel resolution).
+3. Optional N6 (bounded parallel resolution).
 
 Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified
 live; -dup-field pinned from observation (BOTH resolvers refuse ambiguous field

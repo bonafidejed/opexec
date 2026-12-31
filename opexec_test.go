@@ -529,3 +529,53 @@ func TestNormalizeRefs(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeRequest pins L5: the request envelope is parsed strictly.
+// Unknown fields (including typos like "id" for "ids") are rejected by name,
+// trailing data after the object is refused, and malformed input errors —
+// all before any credential or network use. Valid envelopes still parse.
+func TestDecodeRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr string // required substring when an error is expected
+	}{
+		{"valid minimal", `{"protocolVersion":1,"ids":["op://V/I/F"]}`, ""},
+		{"valid full", `{"protocolVersion":1,"provider":"opexec","ids":["op://V/I/F","op://V/S/F"]}`, ""},
+		{"unknown extra field rejected by name", `{"protocolVersion":1,"provider":"opexec","ids":["op://V/I/F"],"secrets":"boom"}`, `unknown field "secrets"`},
+		{"typo id rejected", `{"protocolVersion":1,"provider":"opexec","id":"op://V/I/F"}`, `unknown field "id"`},
+		{"future field rejected", `{"protocolVersion":1,"ids":["op://V/I/F"],"requestId":"abc"}`, `unknown field "requestId"`},
+		{"trailing second document rejected", `{"protocolVersion":1,"ids":["a"]} {"protocolVersion":1,"ids":["b"]}`, "trailing data"},
+		{"trailing garbage rejected", `{"protocolVersion":1,"ids":["a"]}garbage`, "trailing data"},
+		// Note: json.Decoder's wording differs from json.Unmarshal here
+		// ("unexpected EOF" vs "unexpected end of JSON input"); both mean
+		// truncated input. Pinned so the swap is deliberate.
+		{"malformed json", `{"protocolVersion":`, "unexpected EOF"},
+		{"empty input", ``, "EOF"},
+		{"array instead of object", `[]`, "cannot unmarshal array"},
+		{"ids wrong type", `{"protocolVersion":1,"ids":"op://V/I/F"}`, "cannot unmarshal string"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := decodeRequest([]byte(tt.raw))
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("decodeRequest(%s) = %+v, want error containing %q", tt.raw, req, tt.wantErr)
+				}
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error %q does not contain %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeRequest(%s) unexpected error: %v", tt.raw, err)
+			}
+			if req.ProtocolVersion != 1 {
+				t.Errorf("ProtocolVersion = %d, want 1", req.ProtocolVersion)
+			}
+			if len(req.IDs) == 0 {
+				t.Error("IDs empty for a valid envelope")
+			}
+		})
+	}
+}

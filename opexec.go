@@ -340,6 +340,29 @@ func shouldFallbackToServiceAccount(err error) bool {
 	return true
 }
 
+// decodeRequest strictly parses the OpenClaw exec request envelope. Unknown
+// fields are rejected rather than silently ignored: answering a request that
+// carries directives this build does not understand risks serving values
+// while quietly not honoring behavior the caller asked for. Protocol
+// additions are supposed to bump protocolVersion, which validateRequest
+// already polices, so strictness here is the belt to that suspenders.
+// Trailing data after the JSON object is rejected too, matching
+// json.Unmarshal's strictness. Caveat inherited from encoding/json: field
+// matching is case-insensitive, so {"IDS": [...]} still binds to IDs; this
+// catches foreign field NAMES, not unusual casing.
+func decodeRequest(raw []byte) (Request, error) {
+	var req Request
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return Request{}, err
+	}
+	if dec.More() {
+		return Request{}, errors.New("unexpected trailing data after the request JSON object")
+	}
+	return req, nil
+}
+
 // supportedProtocolVersion is the version of OpenClaw's SecretRef exec
 // protocol (the stdin/stdout envelope defined by the Gateway, not opexec's
 // own version) that this build implements.
@@ -416,8 +439,7 @@ func main() {
 
 	log.Printf("Raw input received: %s\n", string(rawInput))
 
-	var req Request
-	err = json.Unmarshal(rawInput, &req)
+	req, err := decodeRequest(rawInput)
 	if err != nil {
 		log.Fatalf("Unable to parse raw input as JSON: %v", err)
 	}
