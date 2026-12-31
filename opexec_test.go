@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -451,43 +450,81 @@ func TestFindMatchingField(t *testing.T) {
 	}
 }
 
-// TestValidateRequest pins L1: only OpenClaw exec protocol version 1 is
+// TestValidateRequest pins L1+L4: only OpenClaw exec protocol version 1 is
 // served; everything else (including a missing/zero version) is refused with
-// a message naming the offending version. The provider alias is deliberately
+// a message naming the offending version. Requests with no ids or an
+// empty/whitespace-only id are refused. The provider alias is deliberately
 // unvalidated (it is the operator's secrets.providers.<alias> name), so any
 // provider value must pass alongside version 1.
 func TestValidateRequest(t *testing.T) {
+	oneID := []string{"op://Vault/Item/field"}
 	tests := []struct {
 		name     string
 		version  int
 		provider string
-		wantErr  bool
+		ids      []string
+		wantErr  string // required substring when an error is expected
 	}{
-		{"supported v1", 1, "opexec", false},
-		{"supported v1, arbitrary alias", 1, "vault", false},
-		{"supported v1, empty provider", 1, "", false},
-		{"zero (missing) version", 0, "opexec", true},
-		{"future version", 2, "opexec", true},
-		{"negative version", -3, "opexec", true},
+		{"supported v1", 1, "opexec", oneID, ""},
+		{"supported v1, arbitrary alias", 1, "vault", oneID, ""},
+		{"supported v1, empty provider", 1, "", oneID, ""},
+		{"zero (missing) version", 0, "opexec", oneID, "unsupported protocolVersion 0"},
+		{"future version", 2, "opexec", oneID, "unsupported protocolVersion 2"},
+		{"negative version", -3, "opexec", oneID, "unsupported protocolVersion -3"},
+		{"nil ids", 1, "opexec", nil, "no ids"},
+		{"empty ids list", 1, "opexec", []string{}, "no ids"},
+		{"empty id entry", 1, "opexec", []string{"op://A/B/C", ""}, "empty id at position 1"},
+		{"whitespace-only id entry", 1, "opexec", []string{"   "}, "empty id at position 0"},
+		{"tab/newline-only id entry", 1, "opexec", []string{"\t\n "}, "empty id at position 0"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := validateRequest(Request{
 				ProtocolVersion: tt.version,
 				Provider:        tt.provider,
-				IDs:             []string{"op://Vault/Item/field"},
+				IDs:             tt.ids,
 			})
-			if tt.wantErr {
+			if tt.wantErr != "" {
 				if err == nil {
-					t.Fatalf("validateRequest(version=%d) = nil, want error", tt.version)
+					t.Fatalf("validateRequest(version=%d, ids=%q) = nil, want error containing %q", tt.version, tt.ids, tt.wantErr)
 				}
-				if !strings.Contains(err.Error(), strconv.Itoa(tt.version)) {
-					t.Errorf("error %q does not mention the offending version %d", err, tt.version)
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error %q does not contain %q", err, tt.wantErr)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("validateRequest(version=%d, provider=%q) unexpected error: %v", tt.version, tt.provider, err)
+			}
+		})
+	}
+}
+
+// TestNormalizeRefs pins L4: surrounding whitespace is trimmed once so both
+// backends resolve the same string and responses key on the canonical id;
+// inner whitespace (legitimate title content) is preserved.
+func TestNormalizeRefs(t *testing.T) {
+	tests := []struct {
+		name string
+		ids  []string
+		want []string
+	}{
+		{"already clean", []string{"op://Vault/Item/field"}, []string{"op://Vault/Item/field"}},
+		{"trims leading and trailing", []string{"  op://Vault/Item/field \t"}, []string{"op://Vault/Item/field"}},
+		{"preserves inner whitespace", []string{" op://My Vault/Some Item/field "}, []string{"op://My Vault/Some Item/field"}},
+		{"multiple ids trimmed independently", []string{" op://A/B/C", "op://D/E/F "}, []string{"op://A/B/C", "op://D/E/F"}},
+		{"newline padding trimmed", []string{"\nop://A/B/C\n"}, []string{"op://A/B/C"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeRefs(Request{ProtocolVersion: 1, IDs: tt.ids})
+			if len(got) != len(tt.want) {
+				t.Fatalf("normalizeRefs() = %q, want %q", got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Fatalf("normalizeRefs()[%d] = %q, want %q", i, got[i], tt.want[i])
+				}
 			}
 		})
 	}

@@ -350,7 +350,9 @@ const supportedProtocolVersion = 1
 // protocolVersion is OpenClaw's exec protocol version sent by the Gateway:
 // answering a request in a protocol we do not implement would be silent
 // contract drift, so anything other than the implemented version is refused
-// before any credential check or network call. The provider alias is
+// before any credential check or network call. A request with no ids (or an
+// empty/whitespace-only id) is likewise refused: it is a caller bug, and a
+// successful-looking empty response would hide it. The provider alias is
 // deliberately NOT validated: per the contract it is the operator-chosen
 // secrets.providers.<alias> name from the OpenClaw config
 // (^[a-z][a-z0-9_-]{0,63}$), which need not be "opexec".
@@ -358,7 +360,31 @@ func validateRequest(req Request) error {
 	if req.ProtocolVersion != supportedProtocolVersion {
 		return fmt.Errorf("unsupported protocolVersion %d: this build implements OpenClaw exec protocol version %d", req.ProtocolVersion, supportedProtocolVersion)
 	}
+	if len(req.IDs) == 0 {
+		return errors.New("request contains no ids")
+	}
+	for i, id := range req.IDs {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("request contains an empty id at position %d", i)
+		}
+	}
 	return nil
+}
+
+// normalizeRefs returns the request's references with surrounding whitespace
+// trimmed. OpenClaw itself cannot send ids containing whitespace (exec ids
+// must match ^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,255}$ per the SecretRef
+// contract), so this is defense-in-depth for hand-edited payloads and other
+// callers, applied once so BOTH backends see identical strings. Inner
+// whitespace is preserved: it is legitimate title content (e.g.
+// "op://My Vault/Some Item/field"). Responses are keyed by the canonical
+// (trimmed) id; the raw request is already logged for forensics.
+func normalizeRefs(req Request) []string {
+	refs := make([]string, 0, len(req.IDs))
+	for _, id := range req.IDs {
+		refs = append(refs, strings.TrimSpace(id))
+	}
+	return refs
 }
 
 func main() {
@@ -399,7 +425,7 @@ func main() {
 	if verr := validateRequest(req); verr != nil {
 		log.Fatalf("Rejecting request: %v", verr)
 	}
-	refs := req.IDs
+	refs := normalizeRefs(req)
 
 	log.Printf("Found out the list of References is : %s\n", refs)
 

@@ -85,6 +85,18 @@ verified correct; everything else is deferred.
   secrets.providers.<alias> name). Tests: TestValidateRequest + direct-binary
   rejection checks + all e2e modes assert the echoed protocolVersion == 1.
 
+- L4 - References are normalized once in main via normalizeRefs() (surrounding
+  whitespace trimmed, inner whitespace preserved as legal title content), so
+  BOTH backends resolve identical strings and responses key on the canonical
+  (trimmed) id. Empty/missing ids arrays and empty/whitespace-only entries are
+  refused by validateRequest() before credentials or network. Honest scope
+  note: OpenClaw cannot itself send whitespace in ids (exec id pattern
+  ^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,255}$), so trimming is defense-in-depth for
+  hand-edited payloads/CLI callers, not a live-contract fix. Tests:
+  TestValidateRequest (11 cases incl. nil/empty/whitespace ids) +
+  TestNormalizeRefs (5 cases) + direct-binary probes (padded ref resolved with
+  canonical keys; no-ids and blank-id requests refused exit 1).
+
 - Documentation discoveries (docs.openclaw.ai SecretRef contract, 2026-12-30):
   - V1 further confirmed from source: response values are keyed by the request
     id string (the docs example keys by config path only because that is what
@@ -117,9 +129,6 @@ verified correct; everything else is deferred.
 ## Deferred backlog
 
 ### Low
-- L4 - Trim reference strings; handle empty ids. strings.TrimSpace each ref (a stray
-  leading space currently fails as "invalid reference"); optionally reject an empty/missing
-  ids array rather than emitting an empty values.
 - L5 - Reject unknown fields in the request JSON. Use json.Decoder.DisallowUnknownFields()
   so contract drift is noticed instead of silently accepted.
 
@@ -136,13 +145,12 @@ verified correct; everything else is deferred.
 
 ## Suggested next batch
 One commit at a time:
-1. L4 - trim references, reject empty/missing ids.
-2. L5 - json.Decoder DisallowUnknownFields (contract drift fails loudly).
-3. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
+1. L5 - json.Decoder DisallowUnknownFields (contract drift fails loudly).
+2. Nits N3/N4/N5 (log output changes -> update e2e.sh assertions in the same
    commit), plus the README note about exec timeoutMs defaulting to 5000.
-4. E1 (see Documentation discoveries) - per-id errors object with
+3. E1 (see Documentation discoveries) - per-id errors object with
    NOT_FOUND / AMBIGUOUS_DUPLICATE_KEY codes; medium-sized design change.
-5. Optional N6 (bounded parallel resolution).
+4. Optional N6 (bounded parallel resolution).
 
 Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified
 live; -dup-field pinned from observation (BOTH resolvers refuse ambiguous field
