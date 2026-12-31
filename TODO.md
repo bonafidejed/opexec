@@ -3,7 +3,8 @@
 Tracking list from the full code review. Items are grouped by the original
 severity labels (H = high, M = medium, L = low, N = nit, V = verify-against-contract).
 As of this writing, H1, H2, M1, M2, M3, M4, L1, L2, L3, L4, L5, N1, N3, N4,
-N5, E1 are done and V1 is verified correct; only the optional N6 is deferred.
+N5, E1 are done and V1 is verified correct. The backlog is fully closed;
+N6 was considered and deliberately rejected (see Rejected).
 
 ---
 
@@ -193,19 +194,17 @@ N5, E1 are done and V1 is verified correct; only the optional N6 is deferred.
 
 ## Deferred backlog
 
-### Low
-(none remaining)
-
-### Nits / build hygiene
-- N6 - Optional parallel resolution. Resolution is sequential; refs could be resolved with
-  bounded goroutines + ctx for latency on large batches.
+(none - the backlog was fully worked through on 2026-12-30)
 
 ---
 
-## Suggested next batch
-The backlog is empty except:
-1. Optional N6 (bounded parallel resolution) - recommend skipping unless
-   real batch latency is ever observed.
+## Rejected (with reasons)
+
+- N6 - Bounded parallel resolution (refs resolved with bounded goroutines +
+  ctx instead of sequentially). Rejected 2026-12-30 (maintainer decision):
+  OpenClaw's real exec batches are a handful of ids per call, so the latency
+  win does not justify the goroutine plumbing and shared-cache locking it
+  would add. Revisit only if real batch latency is ever observed.
 
 Completed earlier: FIXTURES.md items created in Kai; all fixture modes verified
 live; -dup-field pinned from observation (BOTH resolvers refuse ambiguous field
